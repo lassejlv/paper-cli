@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -68,6 +68,52 @@ pub fn read_context(tools: &mut impl PaperTools, file_id: Option<&str>) -> Resul
         basic,
         selection,
     })
+}
+
+pub fn inspect(tools: &mut impl PaperTools, file_id: Option<&str>) -> Result<Value> {
+    let catalog = ToolCatalog::load(tools)?;
+    catalog.require("list_files")?;
+    catalog.require("get_basic_info")?;
+    catalog.require("get_selection")?;
+
+    let files = list_paper_files(tools)?;
+    require_file_id_if_ambiguous(&files, file_id)?;
+
+    let basic = match call_basic_info(tools, file_id) {
+        Ok(basic) => basic,
+        Err(error) if file_id.is_none() && is_no_file_open(&error) => {
+            return Ok(inspect_output(false, files, None, None));
+        }
+        Err(error) => return Err(error),
+    };
+    let selection = call_selection(tools, file_id)?;
+    Ok(inspect_output(true, files, Some(basic), Some(selection)))
+}
+
+pub fn merge_file_id(mut arguments: Value, file_id: Option<&str>) -> Value {
+    let Some(file_id) = file_id else {
+        return arguments;
+    };
+    let Some(object) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    if !object.contains_key("fileId") {
+        object.insert("fileId".into(), Value::String(file_id.to_owned()));
+    }
+    arguments
+}
+
+pub fn apply_file_id(
+    arguments: Value,
+    name: &str,
+    file_id: Option<&str>,
+    catalog: &ToolCatalog,
+) -> Value {
+    if file_id.is_some() && catalog.accepts_file_id(name) {
+        merge_file_id(arguments, file_id)
+    } else {
+        arguments
+    }
 }
 
 pub struct PaperContext {
@@ -210,28 +256,197 @@ fn context_arguments(file_id: Option<&str>) -> Map<String, Value> {
     arguments
 }
 
-struct ToolCatalog {
-    names: HashSet<String>,
+pub struct ToolCatalog {
+    tools: HashMap<String, ToolInfo>,
+}
+
+struct ToolInfo {
+    accepts_file_id: bool,
 }
 
 impl ToolCatalog {
-    fn load(tools: &mut impl PaperTools) -> Result<Self> {
-        let names = tools
+    pub fn load(tools: &mut impl PaperTools) -> Result<Self> {
+        let tools = tools
             .list_tools()
             .context("failed to read Paper's live tool catalog")?
             .into_iter()
-            .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|tool| {
+                let name = tool.get("name").and_then(Value::as_str)?.to_owned();
+                Some((
+                    name,
+                    ToolInfo {
+                        accepts_file_id: tool_accepts_file_id(&tool),
+                    },
+                ))
+            })
             .collect();
-        Ok(Self { names })
+        Ok(Self { tools })
     }
 
-    fn require(&self, name: &str) -> Result<()> {
-        if self.names.contains(name) {
+    pub fn require(&self, name: &str) -> Result<()> {
+        if self.tools.contains_key(name) {
             return Ok(());
         }
         bail!(
             "Paper does not expose the required `{name}` tool; run `paper tools --names` and update Paper Desktop if needed"
         )
+    }
+
+    pub fn accepts_file_id(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.accepts_file_id)
+    }
+}
+
+fn tool_accepts_file_id(tool: &Value) -> bool {
+    tool.get("inputSchema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|properties| properties.get("fileId"))
+        .is_some()
+}
+
+fn list_paper_files(tools: &mut impl PaperTools) -> Result<Vec<PaperFile>> {
+    let result = tools.call_tool("list_files", json!({ "limit": 50 }))?;
+    let payload = tool_payload(&result, "list_files")?;
+    let files = payload
+        .get("files")
+        .and_then(Value::as_array)
+        .context("list_files response is missing files")?;
+    files.iter().map(PaperFile::parse).collect()
+}
+
+fn require_file_id_if_ambiguous(files: &[PaperFile], file_id: Option<&str>) -> Result<()> {
+    if file_id.is_some() {
+        return Ok(());
+    }
+    let open = files
+        .iter()
+        .filter(|file| file.open == Some(true))
+        .collect::<Vec<_>>();
+    if open.len() > 1 {
+        bail!(
+            "multiple Paper files are open ({}); pass --file-id <id>",
+            quoted_names(open.iter().map(|file| file.name.as_str()))
+        );
+    }
+    Ok(())
+}
+
+fn inspect_output(
+    file_open: bool,
+    files: Vec<PaperFile>,
+    basic: Option<BasicInfo>,
+    selection: Option<Selection>,
+) -> Value {
+    let files_json = files.iter().map(PaperFile::to_json).collect::<Vec<_>>();
+    if !file_open {
+        return json!({
+            "fileOpen": false,
+            "files": files_json
+        });
+    }
+
+    let basic = basic.expect("open inspect reports include basic info");
+    let selection = selection.expect("open inspect reports include selection");
+    let file_id = basic
+        .file_id
+        .clone()
+        .or_else(|| unique_file_id_by_name(&files, &basic.file_name));
+    let artboards = basic
+        .artboards
+        .into_iter()
+        .map(|artboard| {
+            json!({
+                "id": artboard.id,
+                "name": artboard.name,
+                "width": artboard.width,
+                "height": artboard.height
+            })
+        })
+        .collect::<Vec<_>>();
+    let selected = selection
+        .nodes
+        .iter()
+        .map(|node| {
+            let mut value = json!({
+                "id": node.id,
+                "name": node.name
+            });
+            if let Some(artboard_id) = &node.artboard_id {
+                value["artboardId"] = json!(artboard_id);
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    let selected_count = selected.len();
+
+    json!({
+        "fileOpen": true,
+        "file": {
+            "id": file_id,
+            "name": basic.file_name
+        },
+        "page": {
+            "id": basic.page_id,
+            "name": basic.page_name
+        },
+        "artboards": artboards,
+        "selection": selected,
+        "selectedCount": selected_count,
+        "files": files_json
+    })
+}
+
+fn unique_file_id_by_name(files: &[PaperFile], name: &str) -> Option<String> {
+    let matches = files
+        .iter()
+        .filter(|file| file.name == name)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [file] => Some(file.id.clone()),
+        _ => None,
+    }
+}
+
+fn is_no_file_open(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Open a Paper file")
+}
+
+struct PaperFile {
+    id: String,
+    name: String,
+    open: Option<bool>,
+}
+
+impl PaperFile {
+    fn parse(value: &Value) -> Result<Self> {
+        let id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .context("list_files returned a file without an ID")?
+            .to_owned();
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .context("list_files returned a file without a name")?
+            .to_owned();
+        let open = value
+            .get("isOpen")
+            .or_else(|| value.get("open"))
+            .and_then(Value::as_bool);
+        Ok(Self { id, name, open })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut value = json!({
+            "id": self.id,
+            "name": self.name
+        });
+        if let Some(open) = self.open {
+            value["open"] = json!(open);
+        }
+        value
     }
 }
 
@@ -280,7 +495,9 @@ impl SelectedNode {
 }
 
 struct BasicInfo {
+    file_id: Option<String>,
     file_name: String,
+    page_id: Option<String>,
     page_name: String,
     artboards: Vec<Artboard>,
 }
@@ -306,11 +523,21 @@ impl BasicInfo {
             .map(Artboard::parse)
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            file_id: optional_id(&payload, "fileId"),
             file_name,
+            page_id: optional_id(&payload, "pageId"),
             page_name,
             artboards,
         })
     }
+}
+
+fn optional_id(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 struct Artboard {
@@ -404,7 +631,15 @@ mod tests {
             Ok(self
                 .available
                 .iter()
-                .map(|name| json!({ "name": name }))
+                .map(|name| {
+                    let mut tool = json!({ "name": name });
+                    if *name != "list_files" && *name != "get_guide" {
+                        tool["inputSchema"] = json!({
+                            "properties": { "fileId": { "type": "string" } }
+                        });
+                    }
+                    tool
+                })
                 .collect())
         }
 
@@ -415,6 +650,9 @@ mod tests {
             };
             if expected_name != name {
                 bail!("expected call to {expected_name}, got {name}");
+            }
+            if let Some(message) = response.get("__error").and_then(Value::as_str) {
+                bail!("{message}");
             }
             Ok(response)
         }
@@ -459,6 +697,23 @@ mod tests {
 
     fn all_tools() -> Vec<&'static str> {
         vec!["get_selection", "get_basic_info", "get_screenshot"]
+    }
+
+    fn inspect_tools() -> Vec<&'static str> {
+        vec![
+            "list_files",
+            "get_selection",
+            "get_basic_info",
+            "get_screenshot",
+        ]
+    }
+
+    fn list_files_result(files: Value) -> Value {
+        let count = files.as_array().map_or(0, Vec::len);
+        tool_result(json!({
+            "files": files,
+            "count": count
+        }))
     }
 
     #[test]
@@ -782,5 +1037,183 @@ mod tests {
         for (_, arguments) in &tools.calls {
             assert_eq!(arguments["fileId"], "file-1");
         }
+    }
+
+    #[test]
+    fn inspect_includes_ids_and_resolves_file_id_from_name() {
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![
+                (
+                    "list_files",
+                    list_files_result(json!([{
+                        "id": "file-1",
+                        "name": "Example file"
+                    }])),
+                ),
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "artboard-1",
+                        "name": "Dashboard — Desktop",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                (
+                    "get_selection",
+                    selection(json!([{
+                        "id": "node-1",
+                        "name": "Search field",
+                        "artboardId": "artboard-1"
+                    }])),
+                ),
+            ],
+        );
+
+        let output = inspect(&mut tools, None).unwrap();
+
+        assert_eq!(output["fileOpen"], true);
+        assert_eq!(output["file"]["id"], "file-1");
+        assert_eq!(output["file"]["name"], "Example file");
+        assert_eq!(output["artboards"][0]["id"], "artboard-1");
+        assert_eq!(output["selection"][0]["id"], "node-1");
+        assert_eq!(output["selection"][0]["artboardId"], "artboard-1");
+        assert_eq!(output["selectedCount"], 1);
+        assert_eq!(output["files"][0]["id"], "file-1");
+        assert_eq!(tools.calls[0].0, "list_files");
+    }
+
+    #[test]
+    fn inspect_preserves_explicit_file_id_and_page_id() {
+        let mut basic = basic_info(json!([{
+            "id": "artboard-1",
+            "name": "Desktop",
+            "width": 1440,
+            "height": 900
+        }]));
+        let payload: Value =
+            serde_json::from_str(basic["content"][0]["text"].as_str().unwrap()).unwrap();
+        let mut payload = payload;
+        payload["fileId"] = json!("explicit-file");
+        payload["pageId"] = json!("page-9");
+        basic["content"][0]["text"] = json!(payload.to_string());
+
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![
+                (
+                    "list_files",
+                    list_files_result(json!([{
+                        "id": "other-file",
+                        "name": "Example file"
+                    }])),
+                ),
+                ("get_basic_info", basic),
+                ("get_selection", selection(json!([]))),
+            ],
+        );
+
+        let output = inspect(&mut tools, Some("explicit-file")).unwrap();
+        assert_eq!(output["file"]["id"], "explicit-file");
+        assert_eq!(output["page"]["id"], "page-9");
+        assert_eq!(tools.calls[1].1["fileId"], "explicit-file");
+        assert_eq!(tools.calls[2].1["fileId"], "explicit-file");
+    }
+
+    #[test]
+    fn inspect_reports_when_no_file_is_open() {
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![
+                ("list_files", list_files_result(json!([]))),
+                (
+                    "get_basic_info",
+                    json!({
+                        "__error": "Paper tool `get_basic_info` failed: Open a Paper file to use this tool."
+                    }),
+                ),
+            ],
+        );
+
+        let output = inspect(&mut tools, None).unwrap();
+        assert_eq!(output["fileOpen"], false);
+        assert_eq!(output["files"], json!([]));
+        assert_eq!(tools.calls.len(), 2);
+    }
+
+    #[test]
+    fn inspect_requires_file_id_when_multiple_files_are_open() {
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![(
+                "list_files",
+                list_files_result(json!([
+                    {"id": "file-1", "name": "One", "isOpen": true},
+                    {"id": "file-2", "name": "Two", "isOpen": true}
+                ])),
+            )],
+        );
+
+        let error = inspect(&mut tools, None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("multiple Paper files are open"));
+        assert!(message.contains("\"One\", \"Two\""));
+        assert!(message.contains("--file-id"));
+        assert_eq!(tools.calls.len(), 1);
+    }
+
+    #[test]
+    fn inspect_ignores_recent_files_that_are_not_marked_open() {
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![
+                (
+                    "list_files",
+                    list_files_result(json!([
+                        {"id": "file-1", "name": "Example file"},
+                        {"id": "file-2", "name": "Recent other"}
+                    ])),
+                ),
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "artboard-1",
+                        "name": "Desktop",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                ("get_selection", selection(json!([]))),
+            ],
+        );
+
+        let output = inspect(&mut tools, None).unwrap();
+        assert_eq!(output["fileOpen"], true);
+        assert_eq!(output["file"]["id"], "file-1");
+    }
+
+    #[test]
+    fn apply_file_id_only_injects_when_the_tool_accepts_it() {
+        let mut tools = MockTools::new(inspect_tools(), vec![]);
+        let catalog = ToolCatalog::load(&mut tools).unwrap();
+
+        assert_eq!(
+            apply_file_id(json!({}), "get_basic_info", Some("file-1"), &catalog),
+            json!({"fileId": "file-1"})
+        );
+        assert_eq!(
+            apply_file_id(
+                json!({"fileId": "already"}),
+                "get_basic_info",
+                Some("file-1"),
+                &catalog
+            ),
+            json!({"fileId": "already"})
+        );
+        assert_eq!(
+            apply_file_id(json!({}), "list_files", Some("file-1"), &catalog),
+            json!({})
+        );
     }
 }

@@ -6,40 +6,21 @@ schema.
 
 ## 1. Check connectivity and active context
 
-Use the short status for a health check:
+Use `paper inspect` as the default first call. It returns connection details,
+open/recent files, and the current file, page, artboards, and selection with
+IDs in one session:
 
 ```sh
-paper status --short
+paper inspect
+paper inspect --file-id <file-id>
 ```
 
-Expected connected shape:
+Do not continue with a mutation if `fileOpen` is false or the reported file,
+page, or selection is not the user's intended target. Keep node IDs out of the
+user-facing reply; use them only in later `paper call` or `paper batch` arguments.
 
-```json
-{
-  "connected": true,
-  "endpoint": "http://127.0.0.1:29979/mcp",
-  "protocolVersion": "<negotiated-version>",
-  "server": {
-    "name": "paper-desktop",
-    "version": "<installed-version>"
-  }
-}
-```
-
-Then verify the active design:
-
-```sh
-paper context --short
-paper call get_basic_info --text
-paper call get_selection --text
-```
-
-Use `paper context --short --file-id <file-id>` when several files are open. The
-short form includes file/page names, artboard names and dimensions, selected
-node names, and the selection count without exposing raw node IDs.
-
-Do not continue with a mutation if the reported file, page, or selection is not
-the user's intended target.
+`paper status --short` remains a connectivity-only health check. `paper context
+--short` is the human-facing summary without raw node IDs.
 
 ## 2. List files and open one explicitly
 
@@ -107,22 +88,31 @@ correct the JSON.
 
 ## 4. Inspect one selected design surface
 
-Start with the current selection:
-
-```sh
-paper call get_selection --text
-```
-
-For each relevant tool, inspect the schema first:
+Start from `paper inspect` so you already have selection IDs. Prefer `paper
+batch` for the evidence pack so initialize and the Paper guide run once:
 
 ```sh
 paper schema get_node_info
 paper schema get_tree_summary
-paper schema get_computed_styles
-paper schema get_jsx
+paper schema get_screenshot
+paper --file-id <file-id> batch @/tmp/paper-evidence.json
 ```
 
-Then call only the tools needed for the task:
+Example `paper-evidence.json`:
+
+```json
+[
+  {"name": "get_node_info", "arguments": {"nodeId": "<node-id>"}},
+  {"name": "get_tree_summary", "arguments": {"nodeId": "<node-id>"}},
+  {"name": "get_screenshot", "arguments": {"nodeId": "<node-id>", "scale": 1}, "output": "captures/selection.jpg"}
+]
+```
+
+Replace the example fields with the live schema before running. If a step fails,
+stdout still contains prior results with `"ok": false` on the failed step; do
+not continue mutating from a partial pack.
+
+Single-tool calls remain valid:
 
 ```sh
 paper call get_node_info '{"nodeId":"<node-id>"}' --text

@@ -1,3 +1,4 @@
+mod batch;
 mod context;
 mod mcp;
 mod output;
@@ -12,8 +13,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use batch::run_batch;
 use clap::{ArgGroup, Parser, Subcommand};
-use context::{ScreenshotTarget, capture_screenshot, read_context};
+use context::{ScreenshotTarget, apply_file_id, capture_screenshot, inspect, read_context};
 use mcp::McpClient;
 use output::{PreparedOutput, file_names_text, prepare_tool_output};
 use serde_json::{Map, Value, json};
@@ -41,6 +43,10 @@ struct Cli {
     #[arg(long, global = true)]
     compact: bool,
 
+    /// Paper file ID when more than one file is open.
+    #[arg(long, global = true)]
+    file_id: Option<String>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -56,6 +62,9 @@ enum Command {
         #[arg(long)]
         short: bool,
     },
+
+    /// Print file, page, artboards, and selection, including IDs.
+    Inspect,
 
     /// List every tool currently exposed by Paper.
     Tools {
@@ -92,6 +101,13 @@ enum Command {
         force: bool,
     },
 
+    /// Call several Paper tools in one MCP session.
+    Batch {
+        /// JSON array, @path to a JSON file, or - to read JSON from stdin.
+        #[arg(value_name = "STEPS")]
+        steps: Option<String>,
+    },
+
     /// Capture a Paper node directly to an image file.
     #[command(group(
         ArgGroup::new("screenshot_target")
@@ -123,10 +139,6 @@ enum Command {
         #[arg(long)]
         scale: Option<f64>,
 
-        /// Paper file ID when more than one file is open.
-        #[arg(long)]
-        file_id: Option<String>,
-
         /// Overwrite an existing output file.
         #[arg(long)]
         force: bool,
@@ -137,10 +149,6 @@ enum Command {
         /// Omit raw MCP results and raw node IDs.
         #[arg(long)]
         short: bool,
-
-        /// Paper file ID when more than one file is open.
-        #[arg(long)]
-        file_id: Option<String>,
     },
 
     /// List open and recently accessed Paper files.
@@ -218,9 +226,15 @@ fn run() -> Result<()> {
         Err(error) => return Err(error).context("failed to connect to Paper Desktop"),
     };
 
+    let file_id = cli.file_id.clone();
+    let file_id = file_id.as_deref();
     let output = match cli.command {
         Command::Upgrade => unreachable!("upgrade is handled before connecting to Paper"),
         Command::Status { short } => Some(status_output(&cli.url, Some(&initialize_result), short)),
+        Command::Inspect => Some(merge_objects(
+            status_output(&cli.url, Some(&initialize_result), true),
+            inspect(&mut client, file_id)?,
+        )),
         Command::Tools { names } => {
             let tools = client.list_tools()?;
             if names {
@@ -251,13 +265,26 @@ fn run() -> Result<()> {
             output,
             force,
         } => {
-            let arguments = read_json(arguments.as_deref(), json!({}))?;
+            let mut arguments = read_json(arguments.as_deref(), json!({}))?;
             if !arguments.is_object() {
                 bail!("tool arguments must be a JSON object");
+            }
+            if file_id.is_some() {
+                let catalog = context::ToolCatalog::load(&mut client)?;
+                arguments = apply_file_id(arguments, &name, file_id, &catalog);
             }
 
             let result = client.call_tool(&name, arguments)?;
             emit_prepared_output(prepare_tool_output(result, text, output.as_deref(), force)?)
+        }
+        Command::Batch { steps } => {
+            let steps = read_json(steps.as_deref(), Value::Null)?;
+            let outcome = run_batch(&mut client, steps, file_id)?;
+            print_json(&outcome.output, cli.compact)?;
+            if let Some(error) = outcome.error {
+                return Err(error);
+            }
+            None
         }
         Command::Screenshot {
             node_id,
@@ -266,7 +293,6 @@ fn run() -> Result<()> {
             artboard,
             output,
             scale,
-            file_id,
             force,
         } => {
             let target = match (node_id, selected, active_artboard, artboard) {
@@ -276,12 +302,10 @@ fn run() -> Result<()> {
                 (None, false, false, Some(name)) => ScreenshotTarget::Artboard(name),
                 _ => unreachable!("Clap enforces exactly one screenshot target"),
             };
-            let result = capture_screenshot(&mut client, target, file_id.as_deref(), scale)?;
+            let result = capture_screenshot(&mut client, target, file_id, scale)?;
             emit_prepared_output(prepare_tool_output(result, false, Some(&output), force)?)
         }
-        Command::Context { short, file_id } => {
-            Some(read_context(&mut client, file_id.as_deref())?.output(short))
-        }
+        Command::Context { short } => Some(read_context(&mut client, file_id)?.output(short)),
         Command::Files { limit, names } => {
             let result = client.call_tool("list_files", json!({ "limit": limit }))?;
             if names {
@@ -384,6 +408,15 @@ fn emit_prepared_output(output: PreparedOutput) -> Option<Value> {
             None
         }
     }
+}
+
+fn merge_objects(mut base: Value, extra: Value) -> Value {
+    if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    base
 }
 
 fn status_output(endpoint: &str, initialize_result: Option<&Value>, short: bool) -> Value {
@@ -548,33 +581,31 @@ mod tests {
                 names: true
             }
         ));
+        let screenshot = Cli::try_parse_from([
+            "paper",
+            "screenshot",
+            "1-2",
+            "--output",
+            "shot.png",
+            "--scale",
+            "1",
+            "--file-id",
+            "file-1",
+            "--force",
+        ])
+        .unwrap();
+        assert_eq!(screenshot.file_id.as_deref(), Some("file-1"));
         assert!(matches!(
-            Cli::try_parse_from([
-                "paper",
-                "screenshot",
-                "1-2",
-                "--output",
-                "shot.png",
-                "--scale",
-                "1",
-                "--file-id",
-                "file-1",
-                "--force"
-            ])
-            .unwrap()
-            .command,
+            screenshot.command,
             Command::Screenshot {
                 node_id: Some(node_id),
                 selected: false,
                 active_artboard: false,
                 artboard: None,
-                output,
+                ref output,
                 scale: Some(1.0),
-                file_id: Some(file_id),
                 force: true
-            } if node_id == "1-2"
-                && output.as_path() == Path::new("shot.png")
-                && file_id == "file-1"
+            } if node_id == "1-2" && output.as_path() == Path::new("shot.png")
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -675,20 +706,30 @@ mod tests {
 
     #[test]
     fn short_context_flag_parses() {
+        let cli =
+            Cli::try_parse_from(["paper", "context", "--short", "--file-id", "file-1"]).unwrap();
+        assert_eq!(cli.file_id.as_deref(), Some("file-1"));
+        assert!(matches!(cli.command, Command::Context { short: true }));
+    }
+
+    #[test]
+    fn inspect_and_batch_parse() {
         assert!(matches!(
-            Cli::try_parse_from([
-                "paper",
-                "context",
-                "--short",
-                "--file-id",
-                "file-1"
-            ])
-            .unwrap()
-            .command,
-            Command::Context {
-                short: true,
-                file_id: Some(file_id)
-            } if file_id == "file-1"
+            Cli::try_parse_from(["paper", "inspect"]).unwrap().command,
+            Command::Inspect
+        ));
+        let cli = Cli::try_parse_from([
+            "paper",
+            "--file-id",
+            "file-1",
+            "batch",
+            r#"[{"name":"get_basic_info"}]"#,
+        ])
+        .unwrap();
+        assert_eq!(cli.file_id.as_deref(), Some("file-1"));
+        assert!(matches!(
+            cli.command,
+            Command::Batch { steps: Some(steps) } if steps == r#"[{"name":"get_basic_info"}]"#
         ));
     }
 

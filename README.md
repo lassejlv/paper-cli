@@ -104,7 +104,20 @@ paper status --short
 
 The short form emits JSON and exits nonzero if Paper Desktop cannot be reached.
 
-Inspect the current file, page, artboards, and selection without raw node IDs:
+For agents, start with one inspect call. It connects, lists files, and returns
+the current file, page, artboards, and selection **including IDs** in a single
+MCP session:
+
+```sh
+paper inspect
+paper inspect --file-id 01M0YQM4F9KY2YBG2MFCP1J27Q
+```
+
+If Paper marks more than one file as open and `--file-id` is omitted, `inspect`
+fails and lists the open file names. `--file-id` is a global flag and is
+injected into tools whose live schema accepts `fileId`.
+
+`paper context --short` remains the human-facing summary without raw node IDs:
 
 ```sh
 paper context --short
@@ -162,6 +175,21 @@ Arguments can also come from a file or stdin:
 paper call write_html @write-html.json
 printf '%s' '{"nodeIds":["1-2"]}' | paper call get_computed_styles -
 ```
+
+Run several tools in one MCP session so initialize and the Paper guide run
+once. Fail-fast: later steps are skipped, stdout still includes results so far,
+and the process exits nonzero.
+
+```sh
+paper batch @steps.json
+paper --file-id 01M0YQM4F9KY2YBG2MFCP1J27Q batch '[
+  {"name":"get_tree_summary","arguments":{"nodeId":"1-2"}},
+  {"name":"get_screenshot","arguments":{"nodeId":"1-2"},"output":"captures/hero.jpg"}
+]'
+```
+
+Each step is an object with `name`, optional `arguments`, optional `output`
+(decode exactly one image to that path), and optional `force`.
 
 ## Capture images
 
@@ -237,8 +265,9 @@ paper --compact call get_selection
 ```
 
 Every process initializes a standards-compliant Streamable HTTP MCP session and
-loads Paper's required `paper-mcp-instructions` guide before invoking any other
-Paper tool.
+loads Paper's required `paper-mcp-instructions` guide once before the first
+non-guide tool call. `inspect` and `batch` keep follow-up tools in that same
+session.
 
 ## All MCP methods
 
@@ -251,10 +280,12 @@ paper request resources/read '{"uri":"paper://example"}'
 paper notify notifications/cancelled '{"requestId":42,"reason":"cancelled"}'
 ```
 
-Set a different endpoint with `--url` or `PAPER_MCP_URL`:
+Set a different endpoint with `--url` or `PAPER_MCP_URL`. Pass `--file-id` on
+any command to pin file-scoped tools to one open Paper file:
 
 ```sh
 PAPER_MCP_URL=http://127.0.0.1:29979/mcp paper status
+paper --file-id 01M0YQM4F9KY2YBG2MFCP1J27Q call get_selection
 ```
 
 Run `paper help` or `paper help call` for the complete command reference.

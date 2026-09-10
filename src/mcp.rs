@@ -18,6 +18,7 @@ pub struct McpClient {
     session_id: Option<String>,
     protocol_version: String,
     next_id: u64,
+    guide_loaded: bool,
     closed: bool,
 }
 
@@ -34,6 +35,7 @@ impl McpClient {
             session_id: None,
             protocol_version: CLIENT_PROTOCOL_VERSION.to_owned(),
             next_id: 1,
+            guide_loaded: false,
             closed: false,
         };
 
@@ -104,7 +106,7 @@ impl McpClient {
     }
 
     pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        if name != "get_guide" {
+        if name != "get_guide" && !self.guide_loaded {
             let guide = self.request(
                 "tools/call",
                 Some(json!({
@@ -113,6 +115,9 @@ impl McpClient {
                 })),
             )?;
             ensure_tool_succeeded("get_guide", &guide)?;
+            self.guide_loaded = true;
+        } else if name == "get_guide" {
+            self.guide_loaded = true;
         }
 
         let result = self.request(

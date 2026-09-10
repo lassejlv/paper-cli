@@ -1,6 +1,6 @@
 ---
 name: use-paper-cli
-description: Operates Paper Desktop through the paper Rust CLI when native MCP access is unavailable. Use when an agent needs to inspect, create, edit, comment on, capture, export, or otherwise work with Paper design files from shell commands.
+description: Operates Paper Desktop through the paper Rust CLI when native MCP access is unavailable. Use paper inspect to establish file/page/selection context, paper batch to run several tools in one session, and paper call/schema for any live Paper tool. Use when an agent needs to inspect, create, edit, comment on, capture, export, or otherwise work with Paper design files from shell commands.
 ---
 
 # Use Paper CLI
@@ -25,11 +25,15 @@ a remembered argument shape.
    ```
 
 3. Paper Desktop must be running. A Paper file must be open for design tools.
-4. Verify connectivity before doing work:
+4. Establish context with one command:
 
    ```sh
-   paper status --short
+   paper inspect
    ```
+
+   Use `paper inspect --file-id <id>` when several files are open. If inspect
+   reports `fileOpen: false`, ask the user to open a Paper file. Do not continue
+   with mutations until the reported file, page, and selection match the request.
 
 The default endpoint is `http://127.0.0.1:29979/mcp`. Use `--url` or
 `PAPER_MCP_URL` only when the user has configured another endpoint.
@@ -43,6 +47,7 @@ read the exact live schema before each unfamiliar or consequential call:
 paper tools --names
 paper schema <tool-name>
 paper call <tool-name> '<json-object>'
+paper batch @steps.json
 ```
 
 Do not guess parameter names, accepted values, or response shapes. Re-read a
@@ -57,33 +62,44 @@ Use the generic commands as the foundation:
 
 Use convenience commands only where they fit exactly:
 
+- `paper inspect [--file-id <id>]`
+- `paper batch @steps.json`
 - `paper status --short`
 - `paper context --short [--file-id <id>]`
 - `paper files [--limit 50] [--names]`
 - `paper open <file-id-or-url> [--page-id <id>]`
 - `paper screenshot <target> --output <path> [--scale 1] [--file-id <id>] [--force]`
 
+`--file-id` is global. The CLI injects it as `fileId` only when the live tool
+schema accepts that argument. Do not copy node IDs from `inspect` into the
+user-facing reply.
+
 ## Standard workflow
 
 ### 1. Establish file context
 
 ```sh
-paper status --short
-paper files
-paper context --short
-paper call get_basic_info --text
-paper call get_selection --text
+paper inspect
 ```
 
-Use `paper files`, not `--names`, when file IDs are needed. If several files are
-open, target one explicitly:
+Prefer `inspect` over a chain of `status`, `files`, `context`, `get_basic_info`,
+and `get_selection`. It returns IDs agents need for later tool calls in one
+session. Use `paper context --short` only when a human-facing summary without
+IDs is required.
+
+If several files are open, target one explicitly:
 
 ```sh
 paper open <file-id-or-url> --page-id <page-id>
+paper inspect --file-id <file-id>
 ```
 
-Pass `fileId` to tools that support it when ambiguity is possible. Do not assume
-the most recently active file is the intended one.
+Pass `--file-id` (or `fileId` in tool arguments) when ambiguity is possible. Do
+not assume the most recently active file is the intended one.
+
+For several follow-up reads or writes, use `paper batch` so initialize and the
+Paper guide run once. Decode screenshots with a per-step `output` path instead
+of leaving base64 in the JSON.
 
 ### 2. Inspect before mutation
 
@@ -243,9 +259,14 @@ shown by the CLI.
 ## Error handling
 
 - Connection failure: confirm Paper Desktop is running and a file is open, then
-  retry `paper status --short`.
+  retry `paper inspect` or `paper status --short`.
+- `inspect` reports `fileOpen: false`: ask the user to open a Paper file.
+- Multiple open files: pass `--file-id`. `inspect` lists names when Paper marks
+  more than one file as open.
 - Unknown tool: run `paper tools --names`; the catalog may have changed.
 - Invalid arguments: run `paper schema <tool-name>` again and rebuild the JSON.
+- Batch step failure: read `failedStep` in the JSON, fix that call, and rerun
+  the remaining steps. Do not assume later steps ran.
 - `--text` rejection: omit `--text` for structured JSON or use `--output` for
   one image.
 - MIME/extension mismatch: use a compatible extension or omit it for inference.
