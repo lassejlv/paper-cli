@@ -1,6 +1,6 @@
 ---
 name: use-paper-cli
-description: Operates Paper Desktop through the paper Rust CLI when native MCP access is unavailable. Use paper inspect to establish file/page/selection context, paper batch to run several tools in one session, and paper call/schema for any live Paper tool. Use when an agent needs to inspect, create, edit, comment on, capture, export, or otherwise work with Paper design files from shell commands.
+description: Operates Paper Desktop through the paper Rust CLI when native MCP access is unavailable. Use paper inspect, use, html, tree, and batch as the default workflow; paper call/schema remain available for any live Paper tool. Use when an agent needs to inspect, create, edit, comment on, capture, export, or otherwise work with Paper design files from shell commands.
 ---
 
 # Use Paper CLI
@@ -8,6 +8,11 @@ description: Operates Paper Desktop through the paper Rust CLI when native MCP a
 Use `paper` as a generic, schema-driven bridge to Paper Desktop's live MCP
 server. Paper's live tool catalog and schemas are authoritative; never rely on
 a remembered argument shape.
+
+Each `paper` process is a **new MCP session**. Remember the file with `paper
+open` or `paper use`, then later commands reopen it in that process. Do not
+expect `paper open` in one invocation to stick for the next unless state was
+written.
 
 ## Preconditions
 
@@ -31,8 +36,9 @@ a remembered argument shape.
    paper inspect
    ```
 
-   Use `paper inspect --file-id <id>` when several files are open. If inspect
-   reports `fileOpen: false`, ask the user to open a Paper file. Do not continue
+   Prefer `paper use <id>` after a successful open so later processes stick the
+   same file. If inspect reports `fileOpen: false`, open a file (`paper open`
+   or the `open` field) or `paper use <id>`, then inspect again. Do not continue
    with mutations until the reported file, page, and selection match the request.
 
 The default endpoint is `http://127.0.0.1:29979/mcp`. Use `--url` or
@@ -40,39 +46,50 @@ The default endpoint is `http://127.0.0.1:29979/mcp`. Use `--url` or
 
 ## Core rule: discover, then call
 
-The CLI intentionally does not mirror Paper's tool catalog. Discover tools and
-read the exact live schema before each unfamiliar or consequential call:
+Lead with convenience commands, then fall back to generic discovery:
 
 ```sh
-paper tools --names
+paper inspect
+paper use <file-id>
+paper html hero.html --into "Test — Desktop"
+paper tree
+paper batch @steps.json
+paper tools --schemas
 paper schema <tool-name>
 paper call <tool-name> '<json-object>'
-paper batch @steps.json
 ```
 
 Do not guess parameter names, accepted values, or response shapes. Re-read a
-schema after a Paper update or after a validation error.
+schema after a Paper update or after a validation error. Use `@file` JSON only
+as a fallback when `paper html` / `batch` `htmlFile` cannot carry the payload.
 
-Use the generic commands as the foundation:
-
-- `paper call` invokes any advertised Paper tool.
-- `paper schema` reads one live tool definition.
-- `paper request` sends another MCP request after initialization.
-- `paper notify` sends an MCP notification after initialization.
-
-Use convenience commands only where they fit exactly:
+Use convenience commands first:
 
 - `paper inspect [--file-id <id>]`
+- `paper use <id>` / `paper use --clear`
+- `paper html <file|-> --into <name> [--mode insert-children]`
+- `paper tree [target] [--depth N]`
 - `paper batch @steps.json`
+- `paper new <name> --open`
+- `paper artboard <name> --size desktop|tablet|mobile`
+- `paper doctor`
 - `paper status --short`
 - `paper context --short [--file-id <id>]`
 - `paper files [--limit 50] [--names]`
 - `paper open <file-id-or-url> [--page-id <id>]`
 - `paper screenshot <target> --output <path> [--scale 1] [--file-id <id>] [--force]`
 
-`--file-id` is global. The CLI injects it as `fileId` only when the live tool
-schema accepts that argument. Do not copy node IDs from `inspect` into the
-user-facing reply.
+`--file-id` is global and wins over `PAPER_FILE_ID`, which wins over the sticky
+state file. The CLI injects it as `fileId` only when the live tool schema
+accepts that argument. If the schema has no `fileId`, stderr notes that Paper
+will use its active file — session `open_file` from sticky state is the real
+fix. Do not copy node IDs from `inspect` into the user-facing reply.
+
+Default stdout unwraps the MCP envelope. `--raw` keeps it. `--compact` avoids
+PTY line wrapping; write huge payloads to files. `--select /pointer` and
+`--print ids` (`--quiet`) trim unwrapped `call` / `html` / `batch` results.
+Failures print one JSON object to stderr (`code`, `tool`, `message`, `hint`)
+and exit nonzero.
 
 ## Standard workflow
 
@@ -84,18 +101,20 @@ paper inspect
 
 Prefer `inspect` over a chain of `status`, `files`, `context`, `get_basic_info`,
 and `get_selection`. It returns IDs agents need for later tool calls in one
-session. Use `paper context --short` only when a human-facing summary without
-IDs is required.
+session, plus `fileSource` and `impliedFileId`. Use `paper context --short`
+only when a human-facing summary without IDs is required.
 
 If several files are open, target one explicitly:
 
 ```sh
 paper open <file-id-or-url> --page-id <page-id>
-paper inspect --file-id <file-id>
+paper use <file-id>
+paper inspect
 ```
 
 Pass `--file-id` (or `fileId` in tool arguments) when ambiguity is possible. Do
-not assume the most recently active file is the intended one.
+not assume an unremembered file is the intended one. Do not auto-open a guessed
+file.
 
 For several follow-up reads or writes, use `paper batch` so initialize and the
 Paper guide run once. Decode screenshots with a per-step `output` path instead
@@ -103,29 +122,35 @@ of leaving base64 in the JSON.
 
 ### 2. Inspect before mutation
 
-Start with read-only tools. Read schemas before invoking hierarchy, style, JSX,
-font, token, comment, screenshot, or export tools:
+Start with read-only tools. `paper tree` is the usual hierarchy view. Read
+schemas before invoking style, JSX, token, comment, screenshot, or export
+tools:
 
 ```sh
+paper tree
 paper schema get_node_info
-paper schema get_tree_summary
 paper schema get_computed_styles
 paper schema get_screenshot
 ```
 
-Resolve the target from `get_selection` or an explicit user-provided node. Do
-not choose a similarly named node when multiple nodes fit.
+Resolve the target from `inspect` selection, `--into` / `tree` exact names, or
+an explicit user-provided node. Do not choose a similarly named node when
+multiple nodes fit.
 
 ### 3. Choose the output mode
 
-**Structured JSON — default**
-
-Use when automation needs the complete MCP result, including annotations,
-structured content, images, or embedded resources:
+**Unwrapped JSON — default**
 
 ```sh
 paper call get_selection
 paper --compact call get_selection
+paper --print ids call get_selection
+```
+
+**Raw MCP envelope**
+
+```sh
+paper --raw call get_selection
 ```
 
 **Text**
@@ -134,6 +159,7 @@ Use only when the response is text-only:
 
 ```sh
 paper call get_basic_info --text
+paper tree
 ```
 
 The CLI rejects `--text` when any non-text content is present. Do not work
@@ -156,7 +182,8 @@ Screenshot convenience targets are mutually exclusive:
 - `--selected` requires exactly one selected node.
 - `--active-artboard` prefers the single selected node's artboard and otherwise
   requires exactly one artboard on the active page.
-- `--artboard "<exact-name>"` requires one exact full-name match.
+- `--artboard "<exact-name>"` uses the name resolver (exact artboard, unique
+  layer, else raw ID).
 - Use a positional node ID when a known node that is not naturally selected or
   named as an artboard is the intended target.
 
@@ -167,24 +194,31 @@ The extension must match the returned MIME type. Omit the extension when the
 CLI should infer it. Parent directories are created automatically. Never add
 `--force` unless replacing that exact file is intended.
 
+After writes, the CLI waits 200ms (`--settle 0` disables) before returning or
+capturing. The first screenshot after a write can still be empty.
+
 ### 4. Supply arguments safely
 
-Use inline JSON for small inputs:
+Prefer `paper html` so HTML is read as bytes and never JSON-escaped in the
+shell:
+
+```sh
+paper html hero.html --into "Test — Desktop" --mode insert-children
+cat hero.html | paper html - --into Activity
+```
+
+Use inline JSON for small generic inputs:
 
 ```sh
 paper call <tool-name> '{"key":"value"}'
 ```
 
-Use a file for long HTML, style updates, token batches, or other complex input:
+Use a file for other complex input, or `--dry-run` to print the arguments that
+would be sent:
 
 ```sh
 paper call <tool-name> @arguments.json
-```
-
-Use stdin when another command produces the arguments:
-
-```sh
-printf '%s' '{"key":"value"}' | paper call <tool-name> -
+paper --dry-run call <tool-name> '{"key":"value"}'
 ```
 
 Arguments for `paper call` must be a JSON object. Keep stdout available for
@@ -194,12 +228,16 @@ machine-readable results; diagnostics and failures are written to stderr.
 
 When the user authorizes design changes:
 
-1. Read the mutation tool's current schema.
+1. Read the mutation tool's current schema (`paper tools --schemas` for a
+   compact catalog).
 2. Respect tool annotations such as `readOnlyHint` and `destructiveHint`.
-3. Before typographic styling, call `get_font_family_info`.
+3. Google Fonts need no `get_font_family_info`; `write_html` already accepts
+   them. Call `get_font_family_info` only for **local** families, and only after
+   `inspect` shows `fileOpen: true` (or after `open` / `use` has set state).
+   Never retry it as session init.
 4. Prefer targeted text/style/move/duplicate operations over rewriting a large
    subtree.
-5. Keep each `write_html` call to one coherent visual group.
+5. Keep each `write_html` / `paper html` call to one coherent visual group.
 6. Preserve unrelated nodes and existing design tokens.
 7. Verify returned node information rather than trusting remembered node IDs.
 
@@ -210,7 +248,7 @@ and verify the relationship.
 
 After meaningful changes:
 
-1. Re-read the changed node or subtree.
+1. Re-read the changed node or subtree (`paper tree` or `get_node_info`).
 2. Capture a screenshot at scale 1 for layout review; use scale 2 only for fine
    typography or small details.
 3. Confirm the actual state matches the request.
@@ -248,7 +286,8 @@ shown by the CLI.
 - Read-only inspection does not authorize mutation.
 - Ask before destructive or unrelated mutations unless the request already
   authorizes them.
-- `paper open` changes Paper's active context; use it deliberately.
+- `paper open` changes Paper's active context and writes sticky state; use it
+  deliberately.
 - `--force` overwrites a local output file and must be explicit.
 - Do not use `paper-gen://` unless the user explicitly requested image
   generation and the relevant Paper guide has been loaded.
@@ -259,14 +298,19 @@ shown by the CLI.
 ## Error handling
 
 - Connection failure: confirm Paper Desktop is running and a file is open, then
-  retry `paper inspect` or `paper status --short`.
-- `inspect` reports `fileOpen: false`: ask the user to open a Paper file.
-- Multiple open files: pass `--file-id`. `inspect` lists names when Paper marks
-  more than one file as open.
+  retry `paper inspect`, `paper doctor`, or `paper status --short`.
+- `inspect` reports `fileOpen: false`: run the `open` command from that JSON, or
+  `paper use <id>`, then inspect again. Do not call design tools yet.
+- A tool fails with `NO_FILE_OPEN`: run `paper open` / `paper use` / `paper
+  inspect`, then retry. Do not retry the same tool while no file is open.
+- Multiple open files: pass `--file-id` or `paper use`. `inspect` lists names
+  when Paper marks more than one file as open.
 - Unknown tool: run `paper tools --names`; the catalog may have changed.
-- Invalid arguments: run `paper schema <tool-name>` again and rebuild the JSON.
-- Batch step failure: read `failedStep` in the JSON, fix that call, and rerun
-  the remaining steps. Do not assume later steps ran.
+- Invalid arguments: run `paper schema <tool-name>` again, or `--dry-run`, and
+  rebuild the JSON.
+- Batch step failure: read `failedStep` and the structured `error.code` in the
+  JSON, fix that call, and rerun the remaining steps. Do not assume later steps
+  ran.
 - `--text` rejection: omit `--text` for structured JSON or use `--output` for
   one image.
 - MIME/extension mismatch: use a compatible extension or omit it for inference.

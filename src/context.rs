@@ -70,7 +70,11 @@ pub fn read_context(tools: &mut impl PaperTools, file_id: Option<&str>) -> Resul
     })
 }
 
-pub fn inspect(tools: &mut impl PaperTools, file_id: Option<&str>) -> Result<Value> {
+pub fn inspect(
+    tools: &mut impl PaperTools,
+    file_id: Option<&str>,
+    file_source: crate::state::FileSource,
+) -> Result<Value> {
     let catalog = ToolCatalog::load(tools)?;
     catalog.require("list_files")?;
     catalog.require("get_basic_info")?;
@@ -82,12 +86,26 @@ pub fn inspect(tools: &mut impl PaperTools, file_id: Option<&str>) -> Result<Val
     let basic = match call_basic_info(tools, file_id) {
         Ok(basic) => basic,
         Err(error) if file_id.is_none() && is_no_file_open(&error) => {
-            return Ok(inspect_output(false, files, None, None));
+            return Ok(inspect_output(
+                false,
+                files,
+                None,
+                None,
+                file_id,
+                file_source,
+            ));
         }
         Err(error) => return Err(error),
     };
     let selection = call_selection(tools, file_id)?;
-    Ok(inspect_output(true, files, Some(basic), Some(selection)))
+    Ok(inspect_output(
+        true,
+        files,
+        Some(basic),
+        Some(selection),
+        file_id,
+        file_source,
+    ))
 }
 
 pub fn merge_file_id(mut arguments: Value, file_id: Option<&str>) -> Value {
@@ -114,6 +132,26 @@ pub fn apply_file_id(
     } else {
         arguments
     }
+}
+
+pub fn is_no_file_open(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("Open a Paper file")
+}
+
+pub fn with_file_open_hint<T>(tools: &mut impl PaperTools, result: Result<T>) -> Result<T> {
+    result.map_err(|error| {
+        if is_no_file_open(&error) {
+            explain_no_file_open(tools, error)
+        } else {
+            error
+        }
+    })
+}
+
+pub fn explain_no_file_open(tools: &mut impl PaperTools, error: anyhow::Error) -> anyhow::Error {
+    let tool = tool_name_from_error(&error);
+    let files = list_paper_files(tools).ok();
+    anyhow::anyhow!(no_file_open_message(&tool, files.as_deref()))
 }
 
 pub struct PaperContext {
@@ -204,37 +242,7 @@ fn resolve_screenshot_target(
                 ),
             }
         }
-        ScreenshotTarget::Artboard(name) => {
-            catalog.require("get_basic_info")?;
-            let basic = call_basic_info(tools, file_id)?;
-            let matches = basic
-                .artboards
-                .iter()
-                .filter(|artboard| artboard.name == name)
-                .collect::<Vec<_>>();
-            match matches.as_slice() {
-                [artboard] => Ok(artboard.id.clone()),
-                [] => {
-                    let available = quoted_names(
-                        basic
-                            .artboards
-                            .iter()
-                            .map(|artboard| artboard.name.as_str()),
-                    );
-                    if available.is_empty() {
-                        bail!(
-                            "no artboard named {name:?} exists on the active page; no artboards are available"
-                        );
-                    }
-                    bail!(
-                        "no artboard named {name:?} exists on the active page; available artboards: {available}"
-                    )
-                }
-                _ => bail!(
-                    "multiple artboards are named {name:?}; rename the duplicates or use a raw node ID"
-                ),
-            }
-        }
+        ScreenshotTarget::Artboard(name) => resolve_node(tools, &name, file_id),
     }
 }
 
@@ -262,6 +270,10 @@ pub struct ToolCatalog {
 
 struct ToolInfo {
     accepts_file_id: bool,
+    required: Vec<String>,
+    properties: Vec<String>,
+    read_only: Option<bool>,
+    destructive: Option<bool>,
 }
 
 impl ToolCatalog {
@@ -276,6 +288,10 @@ impl ToolCatalog {
                     name,
                     ToolInfo {
                         accepts_file_id: tool_accepts_file_id(&tool),
+                        required: tool_required(&tool),
+                        properties: tool_properties(&tool),
+                        read_only: tool_annotation(&tool, "readOnlyHint"),
+                        destructive: tool_annotation(&tool, "destructiveHint"),
                     },
                 ))
             })
@@ -297,6 +313,280 @@ impl ToolCatalog {
             .get(name)
             .is_some_and(|tool| tool.accepts_file_id)
     }
+
+    pub fn required(&self, name: &str) -> &[String] {
+        self.tools
+            .get(name)
+            .map(|tool| tool.required.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn schemas(&self) -> Vec<Value> {
+        let mut names = self.tools.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let tool = &self.tools[&name];
+                json!({
+                    "name": name,
+                    "required": tool.required,
+                    "acceptsFileId": tool.accepts_file_id,
+                    "readOnlyHint": tool.read_only,
+                    "destructiveHint": tool.destructive
+                })
+            })
+            .collect()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub fn has_property(&self, name: &str, property: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.properties.iter().any(|item| item == property))
+    }
+
+    pub fn is_read_only(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .and_then(|tool| tool.read_only)
+            .unwrap_or(false)
+    }
+}
+
+pub fn missing_required_arguments(
+    catalog: &ToolCatalog,
+    name: &str,
+    arguments: &Value,
+) -> Vec<String> {
+    let Some(object) = arguments.as_object() else {
+        return catalog.required(name).to_vec();
+    };
+    catalog
+        .required(name)
+        .iter()
+        .filter(|key| !object.contains_key(key.as_str()))
+        .cloned()
+        .collect()
+}
+
+pub fn note_if_file_id_unused(name: &str, file_id: Option<&str>, catalog: &ToolCatalog) {
+    if let Some(note) = unused_file_id_note(name, file_id, catalog) {
+        eprintln!("{note}");
+    }
+}
+
+pub fn unused_file_id_note(
+    name: &str,
+    file_id: Option<&str>,
+    catalog: &ToolCatalog,
+) -> Option<String> {
+    if file_id.is_some() && catalog.contains(name) && !catalog.accepts_file_id(name) {
+        Some(format!(
+            "note: {name} does not accept fileId; Paper will use its active file"
+        ))
+    } else {
+        None
+    }
+}
+
+pub fn stick_open_file(tools: &mut impl PaperTools, file_id: &str) -> Result<()> {
+    tools
+        .call_tool("open_file", json!({ "fileId": file_id }))
+        .with_context(|| format!("failed to open Paper file `{file_id}` in this session"))?;
+    Ok(())
+}
+
+pub fn apply_resolved_node(
+    mut arguments: Value,
+    name: &str,
+    node_id: &str,
+    catalog: &ToolCatalog,
+) -> Value {
+    let Some(object) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    for key in ["nodeId", "targetNodeId"] {
+        if catalog.has_property(name, key) && !object.contains_key(key) {
+            object.insert(key.to_owned(), Value::String(node_id.to_owned()));
+        }
+    }
+    arguments
+}
+
+pub fn resolve_node(
+    tools: &mut impl PaperTools,
+    target: &str,
+    file_id: Option<&str>,
+) -> Result<String> {
+    let basic = call_basic_info(tools, file_id)?;
+    let artboard_matches = basic
+        .artboards
+        .iter()
+        .filter(|artboard| artboard.name == target)
+        .collect::<Vec<_>>();
+    match artboard_matches.as_slice() {
+        [artboard] => return Ok(artboard.id.clone()),
+        [] => {}
+        _ => bail!(
+            "multiple artboards are named {target:?}; rename the duplicates or use a raw node ID"
+        ),
+    }
+
+    if let Some(root) = tree_search_root(&basic, tools, file_id)? {
+        let layers = named_layers(tools, &root, file_id)?;
+        let layer_matches = layers
+            .iter()
+            .filter(|(name, _)| name == target)
+            .collect::<Vec<_>>();
+        match layer_matches.as_slice() {
+            [(_, id)] => return Ok((*id).clone()),
+            [] => {}
+            matches => {
+                let names = quoted_names(matches.iter().map(|(name, _)| name.as_str()));
+                bail!("multiple nodes are named {target:?} ({names}); use a raw node ID")
+            }
+        }
+    }
+
+    Ok(target.to_owned())
+}
+
+pub fn resolve_tree_root(
+    tools: &mut impl PaperTools,
+    target: Option<&str>,
+    file_id: Option<&str>,
+) -> Result<String> {
+    if let Some(target) = target {
+        return resolve_node(tools, target, file_id);
+    }
+
+    let basic = call_basic_info(tools, file_id)?;
+    match basic.artboards.as_slice() {
+        [artboard] => Ok(artboard.id.clone()),
+        artboards => {
+            let selection = call_selection(tools, file_id)?;
+            if let [node] = selection.nodes.as_slice() {
+                return Ok(node.id.clone());
+            }
+            if artboards.is_empty() {
+                bail!("the active page contains no artboards; pass a target name or node ID");
+            }
+            bail!(
+                "multiple artboards are available ({}); pass a target name or node ID",
+                quoted_names(artboards.iter().map(|artboard| artboard.name.as_str()))
+            )
+        }
+    }
+}
+
+fn tree_search_root(
+    basic: &BasicInfo,
+    tools: &mut impl PaperTools,
+    file_id: Option<&str>,
+) -> Result<Option<String>> {
+    if let [artboard] = basic.artboards.as_slice() {
+        return Ok(Some(artboard.id.clone()));
+    }
+    let selection = call_selection(tools, file_id)?;
+    match selection.nodes.as_slice() {
+        [node] => Ok(Some(
+            node.artboard_id.clone().unwrap_or_else(|| node.id.clone()),
+        )),
+        _ => Ok(None),
+    }
+}
+
+fn named_layers(
+    tools: &mut impl PaperTools,
+    node_id: &str,
+    file_id: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    let mut arguments = context_arguments(file_id);
+    arguments.insert("nodeId".into(), Value::String(node_id.to_owned()));
+    let result = match tools.call_tool("get_tree_summary", Value::Object(arguments)) {
+        Ok(result) => result,
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(parse_tree_names(&tree_summary_text(&result)))
+}
+
+fn tree_summary_text(result: &Value) -> String {
+    if let Some(payload) = result.get("structuredContent") {
+        if let Some(text) = payload.as_str() {
+            return text.to_owned();
+        }
+        if let Some(text) = payload.get("text").and_then(Value::as_str) {
+            return text.to_owned();
+        }
+        if let Some(text) = payload.get("summary").and_then(Value::as_str) {
+            return text.to_owned();
+        }
+    }
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn parse_tree_names(text: &str) -> Vec<(String, String)> {
+    text.lines().filter_map(parse_tree_line).collect()
+}
+
+fn parse_tree_line(line: &str) -> Option<(String, String)> {
+    let name = quoted_name(line)?;
+    let id = node_id_in_line(line)?;
+    Some((name, id))
+}
+
+fn quoted_name(line: &str) -> Option<String> {
+    let start = line.find('"')?;
+    let rest = &line[start + 1..];
+    let end = rest.find('"')?;
+    let name = &rest[..end];
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+fn node_id_in_line(line: &str) -> Option<String> {
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        if let Some(start) = line.rfind(open)
+            && let Some(end) = line[start + 1..].find(close)
+        {
+            let candidate = line[start + 1..start + 1 + end].trim();
+            if looks_like_node_id(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    line.split_whitespace()
+        .rev()
+        .find(|token| looks_like_node_id(token))
+        .map(str::to_owned)
+}
+
+fn looks_like_node_id(value: &str) -> bool {
+    let mut parts = value.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let rest = parts.collect::<Vec<_>>();
+    !rest.is_empty()
+        && !first.is_empty()
+        && first.chars().all(|ch| ch.is_ascii_alphanumeric())
+        && rest
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_alphanumeric()))
 }
 
 fn tool_accepts_file_id(tool: &Value) -> bool {
@@ -304,6 +594,33 @@ fn tool_accepts_file_id(tool: &Value) -> bool {
         .and_then(|schema| schema.get("properties"))
         .and_then(|properties| properties.get("fileId"))
         .is_some()
+}
+
+fn tool_required(tool: &Value) -> Vec<String> {
+    tool.get("inputSchema")
+        .and_then(|schema| schema.get("required"))
+        .and_then(Value::as_array)
+        .map(|required| {
+            required
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tool_properties(tool: &Value) -> Vec<String> {
+    tool.get("inputSchema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn tool_annotation(tool: &Value, key: &str) -> Option<bool> {
+    tool.get("annotations")
+        .and_then(|annotations| annotations.get(key))
+        .and_then(Value::as_bool)
 }
 
 fn list_paper_files(tools: &mut impl PaperTools) -> Result<Vec<PaperFile>> {
@@ -338,13 +655,22 @@ fn inspect_output(
     files: Vec<PaperFile>,
     basic: Option<BasicInfo>,
     selection: Option<Selection>,
+    implied_file_id: Option<&str>,
+    file_source: crate::state::FileSource,
 ) -> Value {
     let files_json = files.iter().map(PaperFile::to_json).collect::<Vec<_>>();
     if !file_open {
-        return json!({
+        let mut output = json!({
             "fileOpen": false,
+            "fileSource": file_source.as_str(),
+            "impliedFileId": implied_file_id,
+            "hint": "No Paper file is open. Open one before calling design tools such as get_font_family_info.",
             "files": files_json
         });
+        if let Some(file) = files.first() {
+            output["open"] = json!(format!("paper open {}", file.id));
+        }
+        return output;
     }
 
     let basic = basic.expect("open inspect reports include basic info");
@@ -383,6 +709,8 @@ fn inspect_output(
 
     json!({
         "fileOpen": true,
+        "fileSource": file_source.as_str(),
+        "impliedFileId": implied_file_id,
         "file": {
             "id": file_id,
             "name": basic.file_name
@@ -407,10 +735,6 @@ fn unique_file_id_by_name(files: &[PaperFile], name: &str) -> Option<String> {
         [file] => Some(file.id.clone()),
         _ => None,
     }
-}
-
-fn is_no_file_open(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("Open a Paper file")
 }
 
 struct PaperFile {
@@ -448,6 +772,41 @@ impl PaperFile {
         }
         value
     }
+}
+
+fn tool_name_from_error(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    if let Some(rest) = text.split("Paper tool `").nth(1)
+        && let Some(name) = rest.split('`').next()
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    "this tool".to_owned()
+}
+
+fn no_file_open_message(tool: &str, files: Option<&[PaperFile]>) -> String {
+    let mut message = format!(
+        "no Paper file is open; `{tool}` cannot run until one is.\nOpen a file, then retry:"
+    );
+    match files {
+        Some(files) if !files.is_empty() => {
+            message.push_str(&format!("\n  paper open {}", files[0].id));
+            message.push_str("\n  paper inspect");
+            let recent = files
+                .iter()
+                .take(5)
+                .map(|file| format!("{:?} ({})", file.name, file.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            message.push_str(&format!("\nRecent files: {recent}"));
+        }
+        _ => {
+            message.push_str("\n  paper inspect");
+            message.push_str("\n  paper open <file-id>");
+        }
+    }
+    message
 }
 
 struct Selection {
@@ -633,9 +992,26 @@ mod tests {
                 .iter()
                 .map(|name| {
                     let mut tool = json!({ "name": name });
-                    if *name != "list_files" && *name != "get_guide" {
+                    if *name == "write_html" {
                         tool["inputSchema"] = json!({
-                            "properties": { "fileId": { "type": "string" } }
+                            "properties": {
+                                "html": { "type": "string" },
+                                "targetNodeId": { "type": "string" },
+                                "mode": { "type": "string" },
+                                "fileId": { "type": "string" }
+                            },
+                            "required": ["html", "targetNodeId", "mode"]
+                        });
+                    } else if *name != "list_files"
+                        && *name != "get_guide"
+                        && *name != "get_font_family_info"
+                    {
+                        tool["inputSchema"] = json!({
+                            "properties": {
+                                "fileId": { "type": "string" },
+                                "nodeId": { "type": "string" },
+                                "targetNodeId": { "type": "string" }
+                            }
                         });
                     }
                     tool
@@ -905,28 +1281,30 @@ mod tests {
     }
 
     #[test]
-    fn named_artboard_lists_available_names_when_no_match_exists() {
+    fn named_artboard_falls_back_to_raw_id_when_no_match_exists() {
         let mut tools = MockTools::new(
             all_tools(),
-            vec![(
-                "get_basic_info",
-                basic_info(json!([
-                    {"id": "secret-1", "name": "Desktop", "width": 1440, "height": 900},
-                    {"id": "secret-2", "name": "Mobile", "width": 390, "height": 844}
-                ])),
-            )],
+            vec![
+                (
+                    "get_basic_info",
+                    basic_info(json!([
+                        {"id": "secret-1", "name": "Desktop", "width": 1440, "height": 900},
+                        {"id": "secret-2", "name": "Mobile", "width": 390, "height": 844}
+                    ])),
+                ),
+                ("get_selection", selection(json!([]))),
+                ("get_screenshot", image_result()),
+            ],
         );
-        let error = capture_screenshot(
+        capture_screenshot(
             &mut tools,
             ScreenshotTarget::Artboard("Tablet".into()),
             None,
             None,
         )
-        .unwrap_err();
-        let message = error.to_string();
+        .unwrap();
 
-        assert!(message.contains("available artboards: \"Desktop\", \"Mobile\""));
-        assert!(!message.contains("secret-1"));
+        assert_eq!(tools.calls.last().unwrap().1["nodeId"], "Tablet");
     }
 
     #[test]
@@ -1071,7 +1449,7 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None).unwrap();
+        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
 
         assert_eq!(output["fileOpen"], true);
         assert_eq!(output["file"]["id"], "file-1");
@@ -1114,8 +1492,15 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, Some("explicit-file")).unwrap();
+        let output = inspect(
+            &mut tools,
+            Some("explicit-file"),
+            crate::state::FileSource::Flag,
+        )
+        .unwrap();
         assert_eq!(output["file"]["id"], "explicit-file");
+        assert_eq!(output["fileSource"], "flag");
+        assert_eq!(output["impliedFileId"], "explicit-file");
         assert_eq!(output["page"]["id"], "page-9");
         assert_eq!(tools.calls[1].1["fileId"], "explicit-file");
         assert_eq!(tools.calls[2].1["fileId"], "explicit-file");
@@ -1136,10 +1521,82 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None).unwrap();
+        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
         assert_eq!(output["fileOpen"], false);
-        assert_eq!(output["files"], json!([]));
+        assert_eq!(output["fileSource"], "none");
+        assert!(output["impliedFileId"].is_null());
+        assert!(
+            output["hint"]
+                .as_str()
+                .unwrap()
+                .contains("get_font_family_info")
+        );
+        assert!(output.get("open").is_none());
         assert_eq!(tools.calls.len(), 2);
+    }
+
+    #[test]
+    fn inspect_closed_state_includes_open_example() {
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![
+                (
+                    "list_files",
+                    list_files_result(json!([{
+                        "id": "01M26FFCWR019QQK2BAW2RC1XB",
+                        "name": "Mintlify.com — UI Kit"
+                    }])),
+                ),
+                (
+                    "get_basic_info",
+                    json!({
+                        "__error": "Paper tool `get_basic_info` failed: Open a Paper file to use this tool."
+                    }),
+                ),
+            ],
+        );
+
+        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
+        assert_eq!(output["fileOpen"], false);
+        assert_eq!(output["open"], "paper open 01M26FFCWR019QQK2BAW2RC1XB");
+    }
+
+    #[test]
+    fn explain_no_file_open_lists_recent_files_and_open_command() {
+        let mut tools = MockTools::new(
+            inspect_tools(),
+            vec![(
+                "list_files",
+                list_files_result(json!([{
+                    "id": "01M26FFCWR019QQK2BAW2RC1XB",
+                    "name": "Mintlify.com — UI Kit"
+                }])),
+            )],
+        );
+        let error = anyhow::anyhow!(
+            "Paper tool `get_font_family_info` failed: Open a Paper file to use this tool."
+        );
+
+        let message = explain_no_file_open(&mut tools, error).to_string();
+        assert!(message.starts_with("no Paper file is open; `get_font_family_info` cannot run"));
+        assert!(message.contains("paper open 01M26FFCWR019QQK2BAW2RC1XB"));
+        assert!(message.contains("paper inspect"));
+        assert!(message.contains("Mintlify.com — UI Kit"));
+        assert_eq!(tools.calls[0].0, "list_files");
+    }
+
+    #[test]
+    fn explain_no_file_open_falls_back_when_list_files_fails() {
+        let mut tools = MockTools::new(vec!["get_font_family_info"], vec![]);
+        let error = anyhow::anyhow!(
+            "Paper tool `get_font_family_info` failed: Open a Paper file to use this tool."
+        );
+
+        let message = explain_no_file_open(&mut tools, error).to_string();
+        assert!(message.contains("no Paper file is open"));
+        assert!(message.contains("paper inspect"));
+        assert!(message.contains("paper open <file-id>"));
+        assert!(!message.contains("Recent files:"));
     }
 
     #[test]
@@ -1155,7 +1612,7 @@ mod tests {
             )],
         );
 
-        let error = inspect(&mut tools, None).unwrap_err();
+        let error = inspect(&mut tools, None, crate::state::FileSource::None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("multiple Paper files are open"));
         assert!(message.contains("\"One\", \"Two\""));
@@ -1188,7 +1645,7 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None).unwrap();
+        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
         assert_eq!(output["fileOpen"], true);
         assert_eq!(output["file"]["id"], "file-1");
     }
@@ -1214,6 +1671,177 @@ mod tests {
         assert_eq!(
             apply_file_id(json!({}), "list_files", Some("file-1"), &catalog),
             json!({})
+        );
+    }
+
+    #[test]
+    fn unused_file_id_note_for_tools_without_file_id() {
+        let mut tools = MockTools::new(vec!["get_font_family_info", "get_basic_info"], vec![]);
+        let catalog = ToolCatalog::load(&mut tools).unwrap();
+        assert_eq!(
+            unused_file_id_note("get_font_family_info", Some("file-1"), &catalog).as_deref(),
+            Some(
+                "note: get_font_family_info does not accept fileId; Paper will use its active file"
+            )
+        );
+        assert_eq!(
+            unused_file_id_note("get_basic_info", Some("file-1"), &catalog),
+            None
+        );
+    }
+
+    #[test]
+    fn schemas_summarize_live_catalog_without_full_schema() {
+        let mut tools = MockTools::new(vec!["get_basic_info", "get_font_family_info"], vec![]);
+        let catalog = ToolCatalog::load(&mut tools).unwrap();
+        let schemas = catalog.schemas();
+        assert_eq!(schemas[0]["name"], "get_basic_info");
+        assert_eq!(schemas[0]["acceptsFileId"], true);
+        assert_eq!(schemas[1]["name"], "get_font_family_info");
+        assert_eq!(schemas[1]["acceptsFileId"], false);
+        assert!(schemas[0].get("inputSchema").is_none());
+    }
+
+    #[test]
+    fn missing_required_arguments_lists_absent_keys() {
+        let mut tools = MockTools::new(vec!["write_html"], vec![]);
+        let catalog = ToolCatalog::load(&mut tools).unwrap();
+        assert_eq!(
+            missing_required_arguments(&catalog, "write_html", &json!({})),
+            vec!["html", "targetNodeId", "mode"]
+        );
+        assert!(
+            missing_required_arguments(
+                &catalog,
+                "write_html",
+                &json!({
+                    "html": "<div></div>",
+                    "targetNodeId": "1-0",
+                    "mode": "insert-children"
+                })
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolve_node_prefers_unique_artboard_then_unique_layer_then_raw_id() {
+        let mut tools = MockTools::new(
+            vec!["get_basic_info", "get_selection", "get_tree_summary"],
+            vec![
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "1-0",
+                        "name": "Test — Desktop",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "1-0",
+                        "name": "Test — Desktop",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                (
+                    "get_tree_summary",
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": "\"Test — Desktop\" (1-0)\n  \"Hero\" (1-1)\n  \"Footer\" (1-2)"
+                        }]
+                    }),
+                ),
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "1-0",
+                        "name": "Test — Desktop",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                (
+                    "get_tree_summary",
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": "\"Test — Desktop\" (1-0)\n  \"Hero\" (1-1)"
+                        }]
+                    }),
+                ),
+            ],
+        );
+
+        assert_eq!(
+            resolve_node(&mut tools, "Test — Desktop", None).unwrap(),
+            "1-0"
+        );
+        assert_eq!(resolve_node(&mut tools, "Hero", None).unwrap(), "1-1");
+        assert_eq!(resolve_node(&mut tools, "H-9", None).unwrap(), "H-9");
+    }
+
+    #[test]
+    fn resolve_node_rejects_ambiguous_layer_names() {
+        let mut tools = MockTools::new(
+            vec!["get_basic_info", "get_selection", "get_tree_summary"],
+            vec![
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "1-0",
+                        "name": "Desktop",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                (
+                    "get_tree_summary",
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": "\"Hero\" (1-1)\n  \"Hero\" (1-2)"
+                        }]
+                    }),
+                ),
+            ],
+        );
+        let error = resolve_node(&mut tools, "Hero", None).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("multiple nodes are named"));
+        assert!(message.contains("\"Hero\""));
+        assert!(!message.contains("1-1"));
+    }
+
+    #[test]
+    fn resolve_tree_root_uses_the_only_artboard() {
+        let mut tools = MockTools::new(
+            vec!["get_basic_info", "get_selection"],
+            vec![(
+                "get_basic_info",
+                basic_info(json!([{
+                    "id": "1-0",
+                    "name": "Desktop",
+                    "width": 1440,
+                    "height": 900
+                }])),
+            )],
+        );
+        assert_eq!(resolve_tree_root(&mut tools, None, None).unwrap(), "1-0");
+    }
+
+    #[test]
+    fn parse_tree_names_reads_quoted_name_and_id() {
+        assert_eq!(
+            parse_tree_names("\"Hero\" (1-1)\n  \"Footer\" [2-0]"),
+            vec![
+                ("Hero".into(), "1-1".into()),
+                ("Footer".into(), "2-0".into())
+            ]
         );
     }
 }

@@ -2,25 +2,30 @@
 
 Replace values in angle brackets before running commands. For generic tools,
 always run `paper schema <tool-name>` first and adapt the JSON to the live
-schema.
+schema. Prefer `inspect` / `use` / `html` / `tree` / `batch` over `@file` JSON.
 
 ## 1. Check connectivity and active context
 
 Use `paper inspect` as the default first call. It returns connection details,
-open/recent files, and the current file, page, artboards, and selection with
-IDs in one session:
+open/recent files, `fileSource`, and the current file, page, artboards, and
+selection with IDs in one session:
 
 ```sh
 paper inspect
+paper use <file-id>
 paper inspect --file-id <file-id>
 ```
 
 Do not continue with a mutation if `fileOpen` is false or the reported file,
-page, or selection is not the user's intended target. Keep node IDs out of the
-user-facing reply; use them only in later `paper call` or `paper batch` arguments.
+page, or selection is not the user's intended target. If `fileOpen` is false,
+use the `open` field, `paper open <file-id>`, or `paper use <file-id>` and
+inspect again. Google Fonts need no `get_font_family_info`. Call that tool only
+for local families, and only after `fileOpen` is true. Keep node IDs out of the
+user-facing reply.
 
-`paper status --short` remains a connectivity-only health check. `paper context
---short` is the human-facing summary without raw node IDs.
+`paper doctor` is the diagnostics dump (CLI version, endpoint, file state,
+skill path). `paper status --short` remains a connectivity-only health check.
+`paper context --short` is the human-facing summary without raw node IDs.
 
 ## 2. List files and open one explicitly
 
@@ -36,10 +41,11 @@ List names only for a quick interactive overview:
 paper files --names
 ```
 
-Open by file ID:
+Open by file ID (also writes sticky state for later processes):
 
 ```sh
 paper open <file-id>
+paper use <file-id>
 ```
 
 Open a specific page through a full URL:
@@ -48,10 +54,18 @@ Open a specific page through a full URL:
 paper open 'https://app.paper.design/file/<file-id>' --page-id <page-id>
 ```
 
+Create a file or artboard:
+
+```sh
+paper new "Demo" --open
+paper artboard "Desktop" --size desktop
+```
+
 Verify the new context:
 
 ```sh
-paper call get_basic_info --text
+paper inspect
+paper tree
 ```
 
 There is intentionally no fuzzy name matching. If two files have similar names,
@@ -63,6 +77,7 @@ Search the live catalog:
 
 ```sh
 paper tools --names
+paper tools --schemas
 ```
 
 Read a tool's exact schema:
@@ -71,29 +86,26 @@ Read a tool's exact schema:
 paper schema find_nodes
 ```
 
-Build arguments only after reading the schema:
+Build arguments only after reading the schema. `--dry-run` prints what would be
+sent:
 
 ```sh
-cat > /tmp/paper-find-nodes.json <<'JSON'
-{
-  "replace": "these example fields with the live schema"
-}
-JSON
-
-paper call find_nodes @/tmp/paper-find-nodes.json
+paper --dry-run call find_nodes '{"query":"example"}'
 ```
 
 If Paper rejects the arguments, do not keep guessing. Re-read the schema and
-correct the JSON.
+correct the JSON. Use `@file` only when `html` / `htmlFile` cannot carry the
+payload.
 
 ## 4. Inspect one selected design surface
 
 Start from `paper inspect` so you already have selection IDs. Prefer `paper
-batch` for the evidence pack so initialize and the Paper guide run once:
+tree` and `paper batch` for the evidence pack so initialize and the Paper guide
+run once:
 
 ```sh
+paper tree
 paper schema get_node_info
-paper schema get_tree_summary
 paper schema get_screenshot
 paper --file-id <file-id> batch @/tmp/paper-evidence.json
 ```
@@ -101,16 +113,25 @@ paper --file-id <file-id> batch @/tmp/paper-evidence.json
 Example `paper-evidence.json`:
 
 ```json
-[
-  {"name": "get_node_info", "arguments": {"nodeId": "<node-id>"}},
-  {"name": "get_tree_summary", "arguments": {"nodeId": "<node-id>"}},
-  {"name": "get_screenshot", "arguments": {"nodeId": "<node-id>", "scale": 1}, "output": "captures/selection.jpg"}
-]
+{
+  "defaults": {},
+  "steps": [
+    {"name": "get_node_info", "arguments": {"nodeId": "<node-id>"}},
+    {"name": "get_tree_summary", "arguments": {"nodeId": "<node-id>"}},
+    {"name": "get_screenshot", "arguments": {"nodeId": "<node-id>", "scale": 1}, "output": "captures/selection.jpg"}
+  ]
+}
 ```
 
 Replace the example fields with the live schema before running. If a step fails,
 stdout still contains prior results with `"ok": false` on the failed step; do
 not continue mutating from a partial pack.
+
+Write HTML without shell JSON escaping:
+
+```sh
+paper html hero.html --into "Test — Desktop" --mode insert-children
+```
 
 Single-tool calls remain valid:
 

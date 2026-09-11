@@ -19,6 +19,7 @@ pub fn prepare_tool_output(
     text: bool,
     output: Option<&Path>,
     force: bool,
+    raw: bool,
 ) -> Result<PreparedOutput> {
     if text && output.is_some() {
         bail!("--text and --output cannot be used together");
@@ -37,7 +38,77 @@ pub fn prepare_tool_output(
         return Ok(PreparedOutput::Text(extract_text(&result)?));
     }
 
-    Ok(PreparedOutput::Json(result))
+    let value = if raw {
+        result
+    } else {
+        unwrap_tool_result(result)
+    };
+    Ok(PreparedOutput::Json(value))
+}
+
+pub fn unwrap_tool_result(result: Value) -> Value {
+    if let Some(payload) = result.get("structuredContent") {
+        return payload.clone();
+    }
+
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return result;
+    };
+    let texts = content
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    if let [text] = texts.as_slice()
+        && let Ok(payload) = serde_json::from_str::<Value>(text)
+    {
+        return payload;
+    }
+    result
+}
+
+pub fn select_pointer(value: &Value, pointer: &str) -> Result<Value> {
+    let pointer = if pointer.starts_with('/') {
+        pointer.to_owned()
+    } else {
+        format!("/{pointer}")
+    };
+    value
+        .pointer(&pointer)
+        .cloned()
+        .with_context(|| format!("JSON pointer `{pointer}` did not match the result"))
+}
+
+pub fn print_name_ids(value: &Value) -> Result<Value> {
+    let mut pairs = serde_json::Map::new();
+    collect_name_ids(value, &mut pairs);
+    if pairs.is_empty() {
+        bail!("no name/id pairs found in the result; omit --print ids");
+    }
+    Ok(Value::Object(pairs))
+}
+
+fn collect_name_ids(value: &Value, pairs: &mut serde_json::Map<String, Value>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let (Some(name), Some(id)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.get("id").and_then(Value::as_str),
+                ) {
+                    pairs.insert(name.to_owned(), json!(id));
+                } else {
+                    collect_name_ids(item, pairs);
+                }
+            }
+        }
+        Value::Object(object) => {
+            for nested in object.values() {
+                collect_name_ids(nested, pairs);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn file_names_text(result: &Value) -> Result<String> {
@@ -177,7 +248,7 @@ fn extract_single_image(result: &Value) -> Result<EncodedImage<'_>> {
     Ok(EncodedImage { data, mime_type })
 }
 
-fn extract_text(result: &Value) -> Result<String> {
+pub fn extract_text(result: &Value) -> Result<String> {
     let content = content_array(result)?;
     let non_text_types = content
         .iter()
@@ -314,6 +385,7 @@ mod tests {
             false,
             Some(&path),
             false,
+            false,
         )
         .unwrap();
 
@@ -336,6 +408,7 @@ mod tests {
             false,
             Some(&requested),
             false,
+            false,
         )
         .unwrap();
 
@@ -356,6 +429,7 @@ mod tests {
             false,
             Some(&path),
             false,
+            false,
         )
         .unwrap_err();
 
@@ -374,6 +448,7 @@ mod tests {
             false,
             Some(&path),
             true,
+            false,
         )
         .unwrap();
 
@@ -382,8 +457,14 @@ mod tests {
 
     #[test]
     fn rejects_text_for_image_content() {
-        let error = prepare_tool_output(image_result("image/png", PNG_DATA), true, None, false)
-            .unwrap_err();
+        let error = prepare_tool_output(
+            image_result("image/png", PNG_DATA),
+            true,
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("non-text MCP content (image)"));
         assert!(message.contains("--output <path>"));
@@ -405,6 +486,7 @@ mod tests {
             true,
             None,
             false,
+            false,
         )
         .unwrap_err();
 
@@ -422,6 +504,7 @@ mod tests {
             json!({"content": [{"type": "text", "text": "hello"}]}),
             false,
             Some(&directory.path().join("shot.png")),
+            false,
             false,
         )
         .unwrap_err();
@@ -441,6 +524,7 @@ mod tests {
             false,
             Some(&directory.path().join("shot.png")),
             false,
+            false,
         )
         .unwrap_err();
         assert!(error.to_string().contains("2 images"));
@@ -451,7 +535,7 @@ mod tests {
     fn preserves_json_without_output_options() {
         let result = image_result("image/png", PNG_DATA);
         let PreparedOutput::Json(actual) =
-            prepare_tool_output(result.clone(), false, None, false).unwrap()
+            prepare_tool_output(result.clone(), false, None, false, false).unwrap()
         else {
             panic!("expected JSON output");
         };
@@ -465,6 +549,7 @@ mod tests {
             image_result("image/png", PNG_DATA),
             false,
             Some(&directory.path().join("shot.jpg")),
+            false,
             false,
         )
         .unwrap_err();
@@ -482,6 +567,69 @@ mod tests {
         assert_eq!(
             file_names_text(&result).unwrap(),
             "First file\nSecond file\n"
+        );
+    }
+
+    #[test]
+    fn unwraps_structured_content_by_default() {
+        let result = json!({
+            "content": [{"type": "text", "text": "ignore"}],
+            "structuredContent": {"files": [{"name": "Demo"}]}
+        });
+        let PreparedOutput::Json(actual) =
+            prepare_tool_output(result, false, None, false, false).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert_eq!(actual["files"][0]["name"], "Demo");
+    }
+
+    #[test]
+    fn unwraps_single_json_text_block() {
+        let result = json!({
+            "content": [{"type": "text", "text": "{\"count\": 2}"}]
+        });
+        let PreparedOutput::Json(actual) =
+            prepare_tool_output(result, false, None, false, false).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert_eq!(actual["count"], 2);
+    }
+
+    #[test]
+    fn raw_preserves_the_mcp_envelope() {
+        let result = json!({
+            "content": [{"type": "text", "text": "{\"count\": 2}"}]
+        });
+        let PreparedOutput::Json(actual) =
+            prepare_tool_output(result.clone(), false, None, false, true).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert_eq!(actual, result);
+    }
+
+    #[test]
+    fn print_ids_maps_name_to_id() {
+        let value = json!({
+            "nodes": [
+                {"id": "1-0", "name": "Hero"},
+                {"id": "2-0", "name": "Footer"}
+            ]
+        });
+        assert_eq!(
+            print_name_ids(&value).unwrap(),
+            json!({"Hero": "1-0", "Footer": "2-0"})
+        );
+    }
+
+    #[test]
+    fn select_pointer_returns_a_subtree() {
+        let value = json!({"nodes": [{"id": "1-0"}]});
+        assert_eq!(
+            select_pointer(&value, "/nodes").unwrap(),
+            json!([{"id": "1-0"}])
         );
     }
 }

@@ -1,26 +1,38 @@
 mod batch;
 mod context;
+mod errors;
 mod mcp;
 mod output;
+mod state;
 mod upgrade;
 
 use std::{
-    fs,
+    env, fs,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::ExitCode,
+    thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use batch::run_batch;
-use clap::{ArgGroup, Parser, Subcommand};
-use context::{ScreenshotTarget, apply_file_id, capture_screenshot, inspect, read_context};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use context::{
+    ScreenshotTarget, ToolCatalog, apply_file_id, apply_resolved_node, capture_screenshot, inspect,
+    missing_required_arguments, note_if_file_id_unused, read_context, resolve_node,
+    resolve_tree_root, stick_open_file, with_file_open_hint,
+};
 use mcp::McpClient;
-use output::{PreparedOutput, file_names_text, prepare_tool_output};
+use output::{
+    PreparedOutput, extract_text, file_names_text, prepare_tool_output, print_name_ids,
+    select_pointer, unwrap_tool_result,
+};
 use serde_json::{Map, Value, json};
+use state::FileSource;
 
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:29979/mcp";
+const DEFAULT_SETTLE_MS: u64 = 200;
 
 /// Use every tool exposed by Paper Desktop from a terminal or coding agent.
 #[derive(Debug, Parser)]
@@ -47,14 +59,67 @@ struct Cli {
     #[arg(long, global = true)]
     file_id: Option<String>,
 
+    /// Print the raw MCP envelope instead of unwrapping it.
+    #[arg(long, global = true)]
+    raw: bool,
+
+    /// Print a JSON pointer subtree of the unwrapped result.
+    #[arg(long, global = true, value_name = "JSON_POINTER")]
+    select: Option<String>,
+
+    /// Print a name → id map from node arrays.
+    #[arg(long, global = true, value_name = "MODE", value_parser = ["ids"])]
+    print: Option<String>,
+
+    /// Shorthand for `--print ids`.
+    #[arg(long, global = true)]
+    quiet: bool,
+
+    /// Print the arguments that would be sent and do not call the tool.
+    #[arg(long, global = true)]
+    dry_run: bool,
+
+    /// Milliseconds to wait before a screenshot or after a mutation. 0 disables.
+    #[arg(long, global = true, default_value_t = DEFAULT_SETTLE_MS)]
+    settle: u64,
+
     #[command(subcommand)]
     command: Command,
+}
+
+impl Cli {
+    fn print_ids(&self) -> bool {
+        self.quiet || self.print.as_deref() == Some("ids")
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ArtboardSize {
+    Desktop,
+    Tablet,
+    Mobile,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Update this CLI and the globally installed use-paper-cli skill.
     Upgrade,
+
+    /// Remember a Paper file ID for later `paper` processes.
+    #[command(group(
+        ArgGroup::new("use_target")
+            .required(true)
+            .multiple(false)
+            .args(["file_id", "clear"])
+    ))]
+    Use {
+        /// Paper file ID to remember.
+        file_id: Option<String>,
+
+        /// Forget the remembered file ID.
+        #[arg(long)]
+        clear: bool,
+    },
 
     /// Connect and print Paper's server information and capabilities.
     Status {
@@ -69,8 +134,12 @@ enum Command {
     /// List every tool currently exposed by Paper.
     Tools {
         /// Print only tool names, one per line.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "schemas")]
         names: bool,
+
+        /// Print a compact catalog for planning: name, required, hints, fileId.
+        #[arg(long, conflicts_with = "names")]
+        schemas: bool,
     },
 
     /// Print the live JSON schema for one Paper tool.
@@ -99,6 +168,10 @@ enum Command {
         /// Overwrite an existing output file.
         #[arg(long, requires = "output")]
         force: bool,
+
+        /// Resolve this exact artboard or layer name into nodeId/targetNodeId.
+        #[arg(long, value_name = "NAME")]
+        resolve_node: Option<String>,
     },
 
     /// Call several Paper tools in one MCP session.
@@ -107,6 +180,61 @@ enum Command {
         #[arg(value_name = "STEPS")]
         steps: Option<String>,
     },
+
+    /// Write HTML into a named artboard or layer.
+    Html {
+        /// HTML file path, or - to read HTML from stdin.
+        source: String,
+
+        /// Exact artboard or unique layer name, or a raw node ID.
+        #[arg(long)]
+        into: String,
+
+        /// write_html mode.
+        #[arg(long, default_value = "insert-children")]
+        mode: String,
+    },
+
+    /// Print a tree summary for an artboard, selection, or named node.
+    Tree {
+        /// Exact artboard or unique layer name, or a raw node ID.
+        target: Option<String>,
+
+        /// Maximum depth forwarded to get_tree_summary when the schema accepts it.
+        #[arg(long)]
+        depth: Option<u32>,
+    },
+
+    /// Create a new Paper file.
+    New {
+        /// File name.
+        name: String,
+
+        /// Open the file, remember it, and print inspect.
+        #[arg(long)]
+        open: bool,
+    },
+
+    /// Create an artboard on the active page.
+    Artboard {
+        /// Artboard name.
+        name: String,
+
+        /// Preset size.
+        #[arg(long, value_enum, default_value_t = ArtboardSize::Desktop)]
+        size: ArtboardSize,
+
+        /// Override preset width.
+        #[arg(long)]
+        width: Option<u32>,
+
+        /// Override preset height.
+        #[arg(long)]
+        height: Option<u32>,
+    },
+
+    /// Print CLI, connection, file, and skill diagnostics.
+    Doctor,
 
     /// Capture a Paper node directly to an image file.
     #[command(group(
@@ -201,7 +329,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            errors::print_stderr(&error);
             ExitCode::FAILURE
         }
     }
@@ -213,41 +341,72 @@ fn run() -> Result<()> {
         print_json(&upgrade::run()?, cli.compact)?;
         return Ok(());
     }
+    if let Command::Use { file_id, clear } = &cli.command {
+        return run_use(file_id.as_deref(), *clear, cli.compact);
+    }
 
     let timeout = Duration::from_secs(cli.timeout);
     let short_status = matches!(&cli.command, Command::Status { short: true });
+    let doctor = matches!(&cli.command, Command::Doctor);
     let connection = McpClient::connect(&cli.url, timeout);
     let (mut client, initialize_result) = match connection {
         Ok(connection) => connection,
-        Err(error) if short_status => {
-            print_json(&status_output(&cli.url, None, true), cli.compact)?;
+        Err(error) if short_status || doctor => {
+            if doctor {
+                print_json(&doctor_output(&cli, None, None, None), cli.compact)?;
+            } else {
+                print_json(&status_output(&cli.url, None, true), cli.compact)?;
+            }
             return Err(error).context("failed to connect to Paper Desktop");
         }
         Err(error) => return Err(error).context("failed to connect to Paper Desktop"),
     };
 
-    let file_id = cli.file_id.clone();
+    let resolved = state::resolve_file_id(cli.file_id.as_deref());
+    let file_id = resolved.id.clone();
     let file_id = file_id.as_deref();
-    let output = match cli.command {
-        Command::Upgrade => unreachable!("upgrade is handled before connecting to Paper"),
-        Command::Status { short } => Some(status_output(&cli.url, Some(&initialize_result), short)),
+    if needs_sticky_file(&cli.command)
+        && let Some(id) = file_id
+    {
+        stick_open_file(&mut client, id)?;
+    }
+
+    let output = match &cli.command {
+        Command::Upgrade | Command::Use { .. } => {
+            unreachable!("upgrade and use are handled before connecting to Paper")
+        }
+        Command::Status { short } => {
+            Some(status_output(&cli.url, Some(&initialize_result), *short))
+        }
         Command::Inspect => Some(merge_objects(
             status_output(&cli.url, Some(&initialize_result), true),
-            inspect(&mut client, file_id)?,
+            inspect(&mut client, file_id, resolved.source)?,
         )),
-        Command::Tools { names } => {
-            let tools = client.list_tools()?;
-            if names {
-                for tool in tools {
-                    let name = tool
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .context("Paper returned a tool without a name")?;
-                    println!("{name}");
-                }
-                None
+        Command::Doctor => Some(doctor_report(
+            &cli,
+            &mut client,
+            &initialize_result,
+            file_id,
+            resolved.source,
+        )?),
+        Command::Tools { names, schemas } => {
+            if *schemas {
+                let catalog = ToolCatalog::load(&mut client)?;
+                Some(json!(catalog.schemas()))
             } else {
-                Some(json!({ "tools": tools }))
+                let tools = client.list_tools()?;
+                if *names {
+                    for tool in tools {
+                        let name = tool
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .context("Paper returned a tool without a name")?;
+                        println!("{name}");
+                    }
+                    None
+                } else {
+                    Some(json!({ "tools": tools }))
+                }
             }
         }
         Command::Schema { name } => {
@@ -264,28 +423,44 @@ fn run() -> Result<()> {
             text,
             output,
             force,
-        } => {
-            let mut arguments = read_json(arguments.as_deref(), json!({}))?;
-            if !arguments.is_object() {
-                bail!("tool arguments must be a JSON object");
-            }
-            if file_id.is_some() {
-                let catalog = context::ToolCatalog::load(&mut client)?;
-                arguments = apply_file_id(arguments, &name, file_id, &catalog);
-            }
-
-            let result = client.call_tool(&name, arguments)?;
-            emit_prepared_output(prepare_tool_output(result, text, output.as_deref(), force)?)
-        }
+            resolve_node,
+        } => run_call(
+            &cli,
+            &mut client,
+            file_id,
+            name.clone(),
+            arguments.clone(),
+            *text,
+            output.clone(),
+            *force,
+            resolve_node.clone(),
+        )?,
         Command::Batch { steps } => {
             let steps = read_json(steps.as_deref(), Value::Null)?;
-            let outcome = run_batch(&mut client, steps, file_id)?;
-            print_json(&outcome.output, cli.compact)?;
+            let outcome = run_batch(&mut client, steps, file_id, cli.dry_run)?;
+            let value = present_json(outcome.output, &cli)?;
+            print_json(&value, cli.compact)?;
+            if !cli.dry_run {
+                settle(cli.settle);
+            }
             if let Some(error) = outcome.error {
                 return Err(error);
             }
             None
         }
+        Command::Html { source, into, mode } => {
+            run_html(&cli, &mut client, file_id, source, into, mode)?
+        }
+        Command::Tree { target, depth } => {
+            run_tree(&cli, &mut client, file_id, target.as_deref(), *depth)?
+        }
+        Command::New { name, open } => run_new(&cli, &mut client, file_id, name, *open)?,
+        Command::Artboard {
+            name,
+            size,
+            width,
+            height,
+        } => run_artboard(&cli, &mut client, file_id, name, *size, *width, *height)?,
         Command::Screenshot {
             node_id,
             selected,
@@ -295,24 +470,40 @@ fn run() -> Result<()> {
             scale,
             force,
         } => {
-            let target = match (node_id, selected, active_artboard, artboard) {
-                (Some(node_id), false, false, None) => ScreenshotTarget::NodeId(node_id),
+            let target = match (
+                node_id.as_deref(),
+                *selected,
+                *active_artboard,
+                artboard.as_deref(),
+            ) {
+                (Some(node_id), false, false, None) => ScreenshotTarget::NodeId(node_id.to_owned()),
                 (None, true, false, None) => ScreenshotTarget::Selected,
                 (None, false, true, None) => ScreenshotTarget::ActiveArtboard,
-                (None, false, false, Some(name)) => ScreenshotTarget::Artboard(name),
+                (None, false, false, Some(name)) => ScreenshotTarget::Artboard(name.to_owned()),
                 _ => unreachable!("Clap enforces exactly one screenshot target"),
             };
-            let result = capture_screenshot(&mut client, target, file_id, scale)?;
-            emit_prepared_output(prepare_tool_output(result, false, Some(&output), force)?)
+            settle(cli.settle);
+            let result = capture_screenshot(&mut client, target, file_id, *scale);
+            let result = with_file_open_hint(&mut client, result)?;
+            emit_prepared_output(prepare_tool_output(
+                result,
+                false,
+                Some(output),
+                *force,
+                cli.raw,
+            )?)?
         }
-        Command::Context { short } => Some(read_context(&mut client, file_id)?.output(short)),
+        Command::Context { short } => {
+            let context = read_context(&mut client, file_id);
+            Some(with_file_open_hint(&mut client, context)?.output(*short))
+        }
         Command::Files { limit, names } => {
             let result = client.call_tool("list_files", json!({ "limit": limit }))?;
-            if names {
+            if *names {
                 print!("{}", file_names_text(&result)?);
                 None
             } else {
-                Some(result)
+                Some(unwrap_output(result, cli.raw))
             }
         }
         Command::Open {
@@ -320,35 +511,441 @@ fn run() -> Result<()> {
             page_id,
         } => {
             let mut arguments = Map::new();
-            arguments.insert("fileId".into(), Value::String(file_id_or_url));
+            arguments.insert("fileId".into(), Value::String(file_id_or_url.clone()));
             if let Some(page_id) = page_id {
-                arguments.insert("pageId".into(), Value::String(page_id));
+                arguments.insert("pageId".into(), Value::String(page_id.clone()));
             }
-            Some(client.call_tool("open_file", Value::Object(arguments))?)
+            let result = client.call_tool("open_file", Value::Object(arguments))?;
+            let remembered = file_id_from_open(file_id_or_url, &result);
+            state::write_active_file(&remembered)?;
+            Some(unwrap_output(result, cli.raw))
         }
         Command::Request { method, params } => {
             let params = params
                 .as_deref()
                 .map(|value| read_json(Some(value), Value::Null))
                 .transpose()?;
-            Some(client.request(&method, params)?)
+            Some(client.request(method, params)?)
         }
         Command::Notify { method, params } => {
             let params = params
                 .as_deref()
                 .map(|value| read_json(Some(value), Value::Null))
                 .transpose()?;
-            client.notify(&method, params)?;
+            client.notify(method, params)?;
             Some(json!({ "accepted": true }))
         }
     };
 
     if let Some(output) = output {
-        print_json(&output, cli.compact)?;
+        print_json(&present_json(output, &cli)?, cli.compact)?;
     }
 
     client.close();
     Ok(())
+}
+
+fn run_use(file_id: Option<&str>, clear: bool, compact: bool) -> Result<()> {
+    if clear {
+        state::clear_active_file()?;
+        print_json(&json!({ "cleared": true }), compact)?;
+        return Ok(());
+    }
+    let file_id = file_id.context("pass a file ID or --clear")?;
+    state::write_active_file(file_id)?;
+    print_json(
+        &json!({
+            "fileId": file_id,
+            "source": FileSource::State.as_str()
+        }),
+        compact,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_call(
+    cli: &Cli,
+    client: &mut McpClient,
+    file_id: Option<&str>,
+    name: String,
+    arguments: Option<String>,
+    text: bool,
+    output: Option<PathBuf>,
+    force: bool,
+    resolve_name: Option<String>,
+) -> Result<Option<Value>> {
+    let mut arguments = read_json(arguments.as_deref(), json!({}))?;
+    if !arguments.is_object() {
+        bail!("tool arguments must be a JSON object");
+    }
+    let catalog = ToolCatalog::load(client)?;
+    catalog.require(&name)?;
+    note_if_file_id_unused(&name, file_id, &catalog);
+    if let Some(target) = resolve_name {
+        let node_id = resolve_node(client, &target, file_id)?;
+        arguments = apply_resolved_node(arguments, &name, &node_id, &catalog);
+    }
+    arguments = apply_file_id(arguments, &name, file_id, &catalog);
+    let missing = missing_required_arguments(&catalog, &name, &arguments);
+    if !missing.is_empty() {
+        bail!(
+            "INVALID_ARGS: `{name}` is missing required arguments: {}",
+            missing.join(", ")
+        );
+    }
+    if cli.dry_run {
+        return Ok(Some(json!({
+            "dryRun": true,
+            "name": name,
+            "arguments": arguments
+        })));
+    }
+
+    let screenshot_output = name == "get_screenshot" && output.is_some();
+    if screenshot_output {
+        settle(cli.settle);
+    }
+    let result = client.call_tool(&name, arguments);
+    let result = with_file_open_hint(client, result)?;
+    if !screenshot_output && !catalog.is_read_only(&name) {
+        settle(cli.settle);
+    }
+    emit_prepared_output(prepare_tool_output(
+        result,
+        text,
+        output.as_deref(),
+        force,
+        cli.raw,
+    )?)
+}
+
+fn run_html(
+    cli: &Cli,
+    client: &mut McpClient,
+    file_id: Option<&str>,
+    source: &str,
+    into: &str,
+    mode: &str,
+) -> Result<Option<Value>> {
+    let html = read_html(source)?;
+    let target_node_id = resolve_node(client, into, file_id)?;
+    let mut arguments = json!({
+        "html": html,
+        "targetNodeId": target_node_id,
+        "mode": mode
+    });
+    let catalog = ToolCatalog::load(client)?;
+    catalog.require("write_html")?;
+    note_if_file_id_unused("write_html", file_id, &catalog);
+    arguments = apply_file_id(arguments, "write_html", file_id, &catalog);
+    if cli.dry_run {
+        return Ok(Some(json!({
+            "dryRun": true,
+            "name": "write_html",
+            "arguments": arguments
+        })));
+    }
+    let result = client.call_tool("write_html", arguments);
+    let result = with_file_open_hint(client, result)?;
+    settle(cli.settle);
+    emit_prepared_output(prepare_tool_output(result, false, None, false, cli.raw)?)
+}
+
+fn run_tree(
+    cli: &Cli,
+    client: &mut McpClient,
+    file_id: Option<&str>,
+    target: Option<&str>,
+    depth: Option<u32>,
+) -> Result<Option<Value>> {
+    let node_id = resolve_tree_root(client, target, file_id)?;
+    let catalog = ToolCatalog::load(client)?;
+    catalog.require("get_tree_summary")?;
+    let mut arguments = json!({ "nodeId": node_id });
+    if let Some(depth) = depth
+        && catalog.has_property("get_tree_summary", "depth")
+    {
+        arguments["depth"] = json!(depth);
+    }
+    note_if_file_id_unused("get_tree_summary", file_id, &catalog);
+    arguments = apply_file_id(arguments, "get_tree_summary", file_id, &catalog);
+    if cli.dry_run {
+        return Ok(Some(json!({
+            "dryRun": true,
+            "name": "get_tree_summary",
+            "arguments": arguments
+        })));
+    }
+    let result = client.call_tool("get_tree_summary", arguments);
+    let result = with_file_open_hint(client, result)?;
+    if cli.raw {
+        return emit_prepared_output(prepare_tool_output(result, false, None, false, true)?);
+    }
+    match extract_text(&result) {
+        Ok(text) => {
+            print!("{text}");
+            Ok(None)
+        }
+        Err(_) => emit_prepared_output(prepare_tool_output(result, false, None, false, false)?),
+    }
+}
+
+fn run_new(
+    cli: &Cli,
+    client: &mut McpClient,
+    file_id: Option<&str>,
+    name: &str,
+    open: bool,
+) -> Result<Option<Value>> {
+    let catalog = ToolCatalog::load(client)?;
+    catalog.require("create_file")?;
+    let mut arguments = json!({ "name": name });
+    arguments = apply_file_id(arguments, "create_file", file_id, &catalog);
+    if cli.dry_run {
+        return Ok(Some(json!({
+            "dryRun": true,
+            "name": "create_file",
+            "arguments": arguments,
+            "open": open
+        })));
+    }
+    let created = client.call_tool("create_file", arguments)?;
+    if !open {
+        settle(cli.settle);
+        return Ok(Some(unwrap_output(created, cli.raw)));
+    }
+    catalog.require("open_file")?;
+    let created_id = created_file_id(&created)?;
+    client.call_tool("open_file", json!({ "fileId": created_id.clone() }))?;
+    state::write_active_file(&created_id)?;
+    settle(cli.settle);
+    Ok(Some(inspect(client, Some(&created_id), FileSource::State)?))
+}
+
+fn run_artboard(
+    cli: &Cli,
+    client: &mut McpClient,
+    file_id: Option<&str>,
+    name: &str,
+    size: ArtboardSize,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<Option<Value>> {
+    let (width, height) = artboard_dimensions(size, width, height);
+    let catalog = ToolCatalog::load(client)?;
+    catalog.require("create_artboard")?;
+    let mut arguments = json!({
+        "name": name,
+        "styles": {
+            "width": width,
+            "height": height
+        }
+    });
+    arguments = apply_file_id(arguments, "create_artboard", file_id, &catalog);
+    if cli.dry_run {
+        return Ok(Some(json!({
+            "dryRun": true,
+            "name": "create_artboard",
+            "arguments": arguments
+        })));
+    }
+    let result = client.call_tool("create_artboard", arguments);
+    let result = with_file_open_hint(client, result)?;
+    settle(cli.settle);
+    emit_prepared_output(prepare_tool_output(result, false, None, false, cli.raw)?)
+}
+
+fn doctor_report(
+    cli: &Cli,
+    client: &mut McpClient,
+    initialize_result: &Value,
+    file_id: Option<&str>,
+    file_source: FileSource,
+) -> Result<Value> {
+    let inspect = inspect(client, file_id, file_source).ok();
+    Ok(doctor_output(
+        cli,
+        Some(initialize_result),
+        inspect.as_ref(),
+        file_id,
+    ))
+}
+
+fn doctor_output(
+    cli: &Cli,
+    initialize_result: Option<&Value>,
+    inspect: Option<&Value>,
+    implied_file_id: Option<&str>,
+) -> Value {
+    let server_info = initialize_result.and_then(|result| result.get("serverInfo"));
+    let files = inspect
+        .and_then(|value| value.get("files"))
+        .and_then(Value::as_array);
+    let open_count = files
+        .map(|files| {
+            files
+                .iter()
+                .filter(|file| file.get("open").and_then(Value::as_bool) == Some(true))
+                .count()
+        })
+        .unwrap_or(0);
+    let recent_count = files.map(Vec::len).unwrap_or(0);
+    json!({
+        "cliVersion": env!("CARGO_PKG_VERSION"),
+        "endpoint": cli.url,
+        "connected": initialize_result.is_some(),
+        "protocolVersion": initialize_result.and_then(|result| result.get("protocolVersion")).cloned(),
+        "server": {
+            "name": server_info.and_then(|server| server.get("name")).cloned(),
+            "version": server_info.and_then(|server| server.get("version")).cloned()
+        },
+        "fileOpen": inspect.and_then(|value| value.get("fileOpen")).cloned().unwrap_or(json!(false)),
+        "fileSource": inspect
+            .and_then(|value| value.get("fileSource"))
+            .cloned()
+            .unwrap_or_else(|| json!(state::resolve_file_id(cli.file_id.as_deref()).source.as_str())),
+        "impliedFileId": inspect
+            .and_then(|value| value.get("impliedFileId"))
+            .cloned()
+            .unwrap_or_else(|| json!(implied_file_id)),
+        "openFileCount": open_count,
+        "recentFileCount": recent_count,
+        "skillPath": discover_skill_path()
+    })
+}
+
+fn needs_sticky_file(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Inspect
+            | Command::Call { .. }
+            | Command::Batch { .. }
+            | Command::Html { .. }
+            | Command::Tree { .. }
+            | Command::New { .. }
+            | Command::Artboard { .. }
+            | Command::Doctor
+            | Command::Screenshot { .. }
+            | Command::Context { .. }
+    )
+}
+
+fn unwrap_output(result: Value, raw: bool) -> Value {
+    if raw {
+        result
+    } else {
+        unwrap_tool_result(result)
+    }
+}
+
+fn present_json(value: Value, cli: &Cli) -> Result<Value> {
+    let value = if let Some(pointer) = &cli.select {
+        select_pointer(&value, pointer)?
+    } else {
+        value
+    };
+    if cli.print_ids() {
+        print_name_ids(&value)
+    } else {
+        Ok(value)
+    }
+}
+
+fn read_html(source: &str) -> Result<String> {
+    let bytes = if source == "-" {
+        let mut input = Vec::new();
+        io::stdin()
+            .read_to_end(&mut input)
+            .context("failed to read HTML from stdin")?;
+        input
+    } else {
+        fs::read(source).with_context(|| format!("failed to read HTML from {source}"))?
+    };
+    String::from_utf8(bytes).context("HTML input is not valid UTF-8")
+}
+
+fn file_id_from_open(target: &str, result: &Value) -> String {
+    let payload = unwrap_tool_result(result.clone());
+    for key in ["fileId", "id"] {
+        if let Some(id) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            return id.to_owned();
+        }
+    }
+    if let Some(id) = payload
+        .pointer("/file/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return id.to_owned();
+    }
+    file_id_from_target(target)
+}
+
+fn file_id_from_target(target: &str) -> String {
+    let trimmed = target.trim();
+    let path = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if path.contains("/file/") || path.starts_with("http://") || path.starts_with("https://") {
+        return path.rsplit('/').next().unwrap_or(trimmed).to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn created_file_id(result: &Value) -> Result<String> {
+    let payload = unwrap_tool_result(result.clone());
+    for pointer in ["/fileId", "/id", "/file/id"] {
+        if let Some(id) = payload
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            return Ok(id.to_owned());
+        }
+    }
+    bail!("create_file did not return a file ID")
+}
+
+fn artboard_dimensions(size: ArtboardSize, width: Option<u32>, height: Option<u32>) -> (u32, u32) {
+    let (preset_width, preset_height) = match size {
+        ArtboardSize::Desktop => (1440, 900),
+        ArtboardSize::Tablet => (768, 1024),
+        ArtboardSize::Mobile => (390, 844),
+    };
+    (
+        width.unwrap_or(preset_width),
+        height.unwrap_or(preset_height),
+    )
+}
+
+fn settle(ms: u64) {
+    if ms > 0 {
+        thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+fn discover_skill_path() -> Option<String> {
+    let home = env::var("HOME")
+        .ok()
+        .or_else(|| env::var("USERPROFILE").ok())?;
+    let candidates = [
+        ".agents/skills/use-paper-cli/SKILL.md",
+        ".claude/skills/use-paper-cli/SKILL.md",
+        ".codex/skills/use-paper-cli/SKILL.md",
+        ".cursor/skills/use-paper-cli/SKILL.md",
+        ".agents/skills/use-paper-cli",
+        ".claude/skills/use-paper-cli",
+    ];
+    candidates.iter().find_map(|suffix| {
+        let path = Path::new(&home).join(suffix);
+        path.exists().then(|| path.display().to_string())
+    })
 }
 
 fn read_json(source: Option<&str>, default: Value) -> Result<Value> {
@@ -400,12 +997,12 @@ fn print_json(value: &Value, compact: bool) -> Result<()> {
     Ok(())
 }
 
-fn emit_prepared_output(output: PreparedOutput) -> Option<Value> {
+fn emit_prepared_output(output: PreparedOutput) -> Result<Option<Value>> {
     match output {
-        PreparedOutput::Json(value) => Some(value),
+        PreparedOutput::Json(value) => Ok(Some(value)),
         PreparedOutput::Text(text) => {
             print!("{text}");
-            None
+            Ok(None)
         }
     }
 }
@@ -524,7 +1121,8 @@ mod tests {
                 arguments: None,
                 text: false,
                 output: None,
-                force: false
+                force: false,
+                resolve_node: None
             } if name == "get_basic_info"
         ));
         assert!(matches!(
@@ -741,5 +1339,106 @@ mod tests {
                 .command,
             Command::Status { short: true }
         ));
+    }
+
+    #[test]
+    fn agent_economy_commands_parse() {
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "use", "file-1"])
+                .unwrap()
+                .command,
+            Command::Use { file_id: Some(id), clear: false } if id == "file-1"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "use", "--clear"])
+                .unwrap()
+                .command,
+            Command::Use { clear: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "paper",
+                "html",
+                "hero.html",
+                "--into",
+                "Test — Desktop"
+            ])
+            .unwrap()
+            .command,
+            Command::Html { source, into, mode } if source == "hero.html" && into == "Test — Desktop" && mode == "insert-children"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "tree", "--depth", "3"])
+                .unwrap()
+                .command,
+            Command::Tree {
+                target: None,
+                depth: Some(3)
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "new", "Demo", "--open"])
+                .unwrap()
+                .command,
+            Command::New { name, open: true } if name == "Demo"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "artboard", "Mobile", "--size", "mobile"])
+                .unwrap()
+                .command,
+            Command::Artboard { name, size: ArtboardSize::Mobile, width: None, height: None } if name == "Mobile"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "doctor"]).unwrap().command,
+            Command::Doctor
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["paper", "tools", "--schemas"])
+                .unwrap()
+                .command,
+            Command::Tools {
+                schemas: true,
+                names: false
+            }
+        ));
+        let cli = Cli::try_parse_from(["paper", "--settle", "0", "--dry-run", "inspect"]).unwrap();
+        assert_eq!(cli.settle, 0);
+        assert!(cli.dry_run);
+        assert_eq!(
+            Cli::try_parse_from(["paper", "inspect"]).unwrap().settle,
+            200
+        );
+    }
+
+    #[test]
+    fn artboard_presets_and_overrides() {
+        assert_eq!(
+            artboard_dimensions(ArtboardSize::Desktop, None, None),
+            (1440, 900)
+        );
+        assert_eq!(
+            artboard_dimensions(ArtboardSize::Tablet, None, None),
+            (768, 1024)
+        );
+        assert_eq!(
+            artboard_dimensions(ArtboardSize::Mobile, Some(400), None),
+            (400, 844)
+        );
+    }
+
+    #[test]
+    fn open_target_extracts_file_id_from_url() {
+        assert_eq!(
+            file_id_from_target("https://app.paper.design/file/file-1?x=1"),
+            "file-1"
+        );
+        assert_eq!(file_id_from_target("file-1"), "file-1");
+    }
+
+    #[test]
+    fn settle_zero_skips_sleep() {
+        let started = std::time::Instant::now();
+        settle(0);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

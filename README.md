@@ -104,18 +104,35 @@ paper status --short
 
 The short form emits JSON and exits nonzero if Paper Desktop cannot be reached.
 
-For agents, start with one inspect call. It connects, lists files, and returns
-the current file, page, artboards, and selection **including IDs** in a single
-MCP session:
+For agents, start with `inspect`, `use`, `html`, `tree`, and `batch`. Each
+`paper` process is a new MCP session, so the CLI remembers the last file in
+`$XDG_STATE_HOME/paper-cli/active-file` (override with `PAPER_STATE_DIR`). On
+the next command it opens that file in the new session.
 
 ```sh
 paper inspect
-paper inspect --file-id 01M0YQM4F9KY2YBG2MFCP1J27Q
+paper use 01M0YQM4F9KY2YBG2MFCP1J27Q
+paper html hero.html --into "Test — Desktop"
+paper tree
+paper batch @steps.json
 ```
 
-If Paper marks more than one file as open and `--file-id` is omitted, `inspect`
-fails and lists the open file names. `--file-id` is a global flag and is
-injected into tools whose live schema accepts `fileId`.
+`inspect` reports `fileSource` (`flag`, `env`, `state`, or `none`) and the
+implied file ID. Resolve order is `--file-id` > `PAPER_FILE_ID` > the state
+file. `paper open` writes that state after a successful open. `paper use
+--clear` forgets it. The CLI does not guess a file when state is empty.
+
+If Paper marks more than one file as open and no file ID is resolved, `inspect`
+fails and lists the open file names. `--file-id` is injected only when the live
+schema accepts `fileId`. Tools such as `get_font_family_info` ignore that
+argument; opening the file in this session is what makes them work.
+
+Default tool output unwraps the MCP envelope (`structuredContent`, or a single
+JSON text block). Pass `--raw` for the full envelope. `--compact` prints JSON
+on one line. The CLI does not wrap long lines; if a PTY wraps output, use
+`--compact` or write large payloads to a file. `--select /pointer` and
+`--print ids` (alias `--quiet`) trim unwrapped results for `call`, `html`, and
+`batch`.
 
 `paper context --short` remains the human-facing summary without raw node IDs:
 
@@ -147,9 +164,34 @@ Open a file by ID, route, or full Paper URL, optionally at a page:
 ```sh
 paper open 01M0YQM4F9KY2YBG2MFCP1J27Q
 paper open 'https://app.paper.design/file/01M0YQM4F9KY2YBG2MFCP1J27Q' --page-id 1-0
+paper use 01M0YQM4F9KY2YBG2MFCP1J27Q
 ```
 
-These are thin adapters over Paper's live `list_files` and `open_file` tools.
+`open` also remembers the file for later processes. `use` only updates that
+memory and does not connect to Paper.
+
+Create a file or artboard:
+
+```sh
+paper new "Demo" --open
+paper artboard "Desktop" --size desktop
+paper artboard "Phone" --size mobile --width 390 --height 844
+```
+
+Sizes are `desktop` (1440×900), `tablet` (768×1024), and `mobile` (390×844).
+`--width` / `--height` override the preset.
+
+## Write HTML and print trees
+
+```sh
+paper html hero.html --into "Test — Desktop" --mode insert-children
+cat hero.html | paper html - --into Activity
+paper tree
+paper tree "Test — Desktop" --depth 3
+```
+
+`--into` and `tree` resolve an exact artboard name, then a unique exact layer
+name, then a raw node ID. Duplicate names fail without guessing.
 
 ## Discover and call tools
 
@@ -157,9 +199,14 @@ Discover capabilities instead of guessing tool names or arguments:
 
 ```sh
 paper tools --names
+paper tools --schemas
 paper schema get_node_info
 paper schema get_screenshot
 ```
+
+`paper tools --schemas` prints one JSON array of `name`, `required`,
+`acceptsFileId`, `readOnlyHint`, and `destructiveHint` without extra schema
+round trips.
 
 Call any tool with an inline JSON object:
 
@@ -167,9 +214,17 @@ Call any tool with an inline JSON object:
 paper call get_basic_info
 paper call get_selection
 paper call get_node_info '{"nodeId":"1-2"}'
+paper call get_screenshot '{"nodeId":"1-2"}' --output captures/screen.jpg
+paper --dry-run call write_html '{"html":"<div></div>","targetNodeId":"1-0","mode":"insert-children"}'
 ```
 
-Arguments can also come from a file or stdin:
+Missing required arguments fail locally after `tools/list` (`INVALID_ARGS`).
+`--dry-run` prints the arguments that would be sent (after file-id injection,
+HTML reads, and name resolution) and does not call the tool.
+
+Arguments can also come from a file or stdin. Prefer `paper html` for HTML so
+the shell never JSON-escapes markup. `@file` remains a fallback for generic
+`call` payloads:
 
 ```sh
 paper call write_html @write-html.json
@@ -188,8 +243,30 @@ paper --file-id 01M0YQM4F9KY2YBG2MFCP1J27Q batch '[
 ]'
 ```
 
+Array form still works. Object form is cheaper when several writes share a
+target:
+
+```json
+{
+  "defaults": { "mode": "insert-children" },
+  "steps": [
+    { "name": "write_html", "into": "Activity", "htmlFile": "hero.html" },
+    { "name": "get_node_info", "arguments": { "nodeId": "$steps[0]/nodes/0/id" } }
+  ]
+}
+```
+
 Each step is an object with `name`, optional `arguments`, optional `output`
-(decode exactly one image to that path), and optional `force`.
+(decode exactly one image to that path), optional `force`, optional `htmlFile`,
+and optional `into`. `defaults` merge under each step (step wins). `$steps[N]`
+is a JSON pointer into a prior unwrapped result.
+
+On failure, stderr is one JSON object with `code`, `tool`, `message`, and
+`hint`. Codes include `NO_FILE_OPEN`, `INVALID_ARGS`, `UNKNOWN_TOOL`,
+`AMBIGUOUS_TARGET`, `NOT_CONNECTED`, and `TOOL_FAILED`.
+
+`paper doctor` prints CLI version, endpoint, connection, protocol, file state,
+file counts, and a best-effort skill path.
 
 ## Capture images
 
@@ -209,6 +286,11 @@ paper screenshot --artboard "Dashboard — Desktop" --output captures/dashboard.
 paper screenshot 1-2 --output captures/screenshot.jpg --scale 1
 paper screenshot 1-2 --output captures/screenshot.jpg --file-id 01M0YQM4F9KY2YBG2MFCP1J27Q
 ```
+
+After HTML writes, mutating `call`s, `batch`, and before `get_screenshot`
+captures, the CLI waits 200ms so Paper can paint (`--settle 0` disables). The
+first capture after a write can still be empty; there is no render-generation
+signal in Paper's live catalog.
 
 Supply exactly one target:
 
@@ -256,7 +338,8 @@ paper call get_basic_info --text
 
 The CLI rejects `--text` for images and other non-text MCP content so base64 is
 not accidentally dumped to the terminal. Use `--output <path>` to decode one
-image, or omit both options to preserve the complete JSON response.
+image, `--raw` for the MCP envelope, or omit those options to print unwrapped
+JSON.
 
 Use compact JSON for scripts:
 
