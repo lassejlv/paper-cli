@@ -179,7 +179,8 @@ paper artboard "Phone" --size mobile --width 390 --height 844
 ```
 
 Sizes are `desktop` (1440×900), `tablet` (768×1024), and `mobile` (390×844).
-`--width` / `--height` override the preset.
+`--width` / `--height` override the preset. Dimensions are sent as whole-pixel
+strings (`"390px"`), matching the live `create_artboard` schema.
 
 ## Write HTML and print trees
 
@@ -192,6 +193,21 @@ paper tree "Test — Desktop" --depth 3
 
 `--into` and `tree` resolve an exact artboard name, then a unique exact layer
 name, then a raw node ID. Duplicate names fail without guessing.
+
+Before any `write_html` payload is sent (`paper html`, batch `htmlFile` /
+inline `html`, or `paper call write_html`), the CLI runs an HTML preflight:
+
+- Local `<img>` paths are rewritten to the `paper-asset://` absolute URLs
+  Paper requires, resolved against the HTML file's directory (or the working
+  directory for stdin and inline payloads). Missing files produce a warning.
+- Base64 data-URI `<img>` sources — which Paper silently renders as 0×0
+  rects — are materialized into a temp asset file and rewritten the same way.
+- Remote `https://` URLs and `paper-gen://` URLs pass through untouched.
+- Patterns Paper silently drops or flattens warn on stderr without failing:
+  empty `<span>` elements, `<span>` with `display: block` (use `<div>`),
+  `display: grid` / `display: inline`, `margin`, and `<table>`.
+
+All preflight output goes to stderr; stdout stays machine-readable.
 
 ## Discover and call tools
 
@@ -306,9 +322,11 @@ Ambiguous selections and artboard names fail without guessing. Errors list
 human-readable names, not raw node IDs. Pass `--file-id` to keep selection,
 artboard resolution, and capture scoped to the same Paper file.
 
-The output extension must match the returned MIME type. If the path has no
-extension, the CLI infers one for supported image formats. Parent directories
-are created automatically. Existing files are protected by default:
+If the path has no extension, the CLI infers one for supported image
+formats. If the extension mismatches the returned MIME type, the CLI corrects
+it (for example `shot.png` becomes `shot.jpg` for JPEG data), notes the final
+path on stderr, and reports it in the JSON result. Parent directories are
+created automatically. Existing files are protected by default:
 
 ```sh
 # Fails if captures/screenshot.jpg already exists

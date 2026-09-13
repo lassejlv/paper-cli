@@ -7,6 +7,7 @@ use crate::context::{
     PaperTools, ToolCatalog, apply_file_id, explain_no_file_open, is_no_file_open, resolve_node,
 };
 use crate::errors;
+use crate::html::{base_dir_for_path, emit_preflight, prepare_html, working_dir};
 use crate::output::{PreparedOutput, prepare_tool_output};
 
 pub struct BatchOutcome {
@@ -38,13 +39,16 @@ pub fn run_batch(
     for (index, mut step) in steps.into_iter().enumerate() {
         step = merge_defaults(&defaults, step);
         catalog.require(&step.name)?;
+        let mut html_base_dir = working_dir();
         if let Some(path) = step.html_file.take() {
+            html_base_dir = base_dir_for_path(&path);
             let html = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read HTML from {}", path.display()))?;
             insert_string_argument(&mut step.arguments, "html", html);
         }
         resolve_into_targets(tools, &mut step.arguments, file_id)?;
         resolve_step_refs(&mut step.arguments, &unwrapped)?;
+        preflight_step_html(&mut step.arguments, &html_base_dir);
         let arguments = apply_file_id(step.arguments, &step.name, file_id, &catalog);
         if dry_run {
             prepared.push(json!({
@@ -269,6 +273,21 @@ fn merge_objects(target: &mut Value, defaults: &Map<String, Value>) {
             object.insert(key.clone(), value.clone());
         }
     }
+}
+
+/// Run HTML preflight on a step carrying an `html` string argument.
+/// Steps without one pass through untouched.
+fn preflight_step_html(arguments: &mut Value, base_dir: &std::path::Path) {
+    let Some(html) = arguments
+        .get("html")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let prepared = prepare_html(&html, base_dir);
+    emit_preflight(&prepared);
+    arguments["html"] = Value::String(prepared.html);
 }
 
 fn insert_string_argument(arguments: &mut Value, key: &str, value: String) {
@@ -703,6 +722,55 @@ mod tests {
         assert_eq!(tools.calls[1].1["targetNodeId"], "1-0");
         assert_eq!(tools.calls[1].1["mode"], "insert-children");
         assert_eq!(tools.calls[2].1["nodeId"], "9-9");
+    }
+
+    #[test]
+    fn html_file_images_are_rewritten_relative_to_the_html_file() {
+        let directory = tempdir().unwrap();
+        let html_path = directory.path().join("hero.html");
+        let asset_path = directory.path().join("photo.jpg");
+        fs::write(&asset_path, b"fake-jpeg").unwrap();
+        fs::write(&html_path, "<div><img src=\"photo.jpg\" /></div>").unwrap();
+
+        let mut tools = MockTools::new(
+            vec!["get_basic_info", "write_html"],
+            vec![
+                (
+                    "get_basic_info",
+                    basic_info(json!([{
+                        "id": "1-0",
+                        "name": "Activity",
+                        "width": 1440,
+                        "height": 900
+                    }])),
+                ),
+                ("write_html", text_result(json!({"ok": true}))),
+            ],
+        );
+
+        let outcome = run_batch(
+            &mut tools,
+            json!([{
+                "name": "write_html",
+                "into": "Activity",
+                "htmlFile": html_path.to_string_lossy(),
+                "arguments": {"mode": "insert-children"}
+            }]),
+            Some("file-1"),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.output["ok"], true);
+        let html = tools.calls[1].1["html"].as_str().unwrap();
+        assert!(
+            html.contains("paper-asset://"),
+            "local img should be rewritten: {html}"
+        );
+        assert!(
+            html.contains(&asset_path.to_string_lossy().replace('\\', "/")),
+            "img should resolve against the html file: {html}"
+        );
     }
 
     #[test]

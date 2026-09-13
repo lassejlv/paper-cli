@@ -1,6 +1,7 @@
 mod batch;
 mod context;
 mod errors;
+mod html;
 mod mcp;
 mod output;
 mod state;
@@ -20,9 +21,10 @@ use batch::run_batch;
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use context::{
     ScreenshotTarget, ToolCatalog, apply_file_id, apply_resolved_node, capture_screenshot, inspect,
-    missing_required_arguments, note_if_file_id_unused, read_context, resolve_node,
-    resolve_tree_root, stick_open_file, with_file_open_hint,
+    missing_required_arguments, read_context, resolve_node, resolve_tree_root, stick_open_file,
+    with_file_open_hint,
 };
+use html::{base_dir_for_html_source, emit_preflight, prepare_html, working_dir};
 use mcp::McpClient;
 use output::{
     PreparedOutput, extract_text, file_names_text, prepare_tool_output, print_name_ids,
@@ -580,12 +582,12 @@ fn run_call(
     }
     let catalog = ToolCatalog::load(client)?;
     catalog.require(&name)?;
-    note_if_file_id_unused(&name, file_id, &catalog);
     if let Some(target) = resolve_name {
         let node_id = resolve_node(client, &target, file_id)?;
         arguments = apply_resolved_node(arguments, &name, &node_id, &catalog);
     }
     arguments = apply_file_id(arguments, &name, file_id, &catalog);
+    arguments = preflight_html_argument(arguments, &working_dir());
     let missing = missing_required_arguments(&catalog, &name, &arguments);
     if !missing.is_empty() {
         bail!(
@@ -627,16 +629,17 @@ fn run_html(
     into: &str,
     mode: &str,
 ) -> Result<Option<Value>> {
-    let html = read_html(source)?;
+    let raw = read_html(source)?;
+    let prepared = prepare_html(&raw, &base_dir_for_html_source(source));
+    emit_preflight(&prepared);
     let target_node_id = resolve_node(client, into, file_id)?;
     let mut arguments = json!({
-        "html": html,
+        "html": prepared.html,
         "targetNodeId": target_node_id,
         "mode": mode
     });
     let catalog = ToolCatalog::load(client)?;
     catalog.require("write_html")?;
-    note_if_file_id_unused("write_html", file_id, &catalog);
     arguments = apply_file_id(arguments, "write_html", file_id, &catalog);
     if cli.dry_run {
         return Ok(Some(json!({
@@ -667,7 +670,6 @@ fn run_tree(
     {
         arguments["depth"] = json!(depth);
     }
-    note_if_file_id_unused("get_tree_summary", file_id, &catalog);
     arguments = apply_file_id(arguments, "get_tree_summary", file_id, &catalog);
     if cli.dry_run {
         return Ok(Some(json!({
@@ -731,16 +733,9 @@ fn run_artboard(
     width: Option<u32>,
     height: Option<u32>,
 ) -> Result<Option<Value>> {
-    let (width, height) = artboard_dimensions(size, width, height);
     let catalog = ToolCatalog::load(client)?;
     catalog.require("create_artboard")?;
-    let mut arguments = json!({
-        "name": name,
-        "styles": {
-            "width": width,
-            "height": height
-        }
-    });
+    let mut arguments = artboard_arguments(name, size, width, height);
     arguments = apply_file_id(arguments, "create_artboard", file_id, &catalog);
     if cli.dry_run {
         return Ok(Some(json!({
@@ -922,6 +917,41 @@ fn artboard_dimensions(size: ArtboardSize, width: Option<u32>, height: Option<u3
         width.unwrap_or(preset_width),
         height.unwrap_or(preset_height),
     )
+}
+
+/// `create_artboard` arguments. The live schema types `styles.width` and
+/// `styles.height` as strings (`"1440px"`), so numeric dimensions are
+/// formatted as whole-pixel values instead of being sent as JSON numbers.
+fn artboard_arguments(
+    name: &str,
+    size: ArtboardSize,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Value {
+    let (width, height) = artboard_dimensions(size, width, height);
+    json!({
+        "name": name,
+        "styles": {
+            "width": format!("{width}px"),
+            "height": format!("{height}px")
+        }
+    })
+}
+
+/// Run HTML preflight on a tool argument object carrying an `html` string.
+/// Payloads without one pass through untouched.
+fn preflight_html_argument(mut arguments: Value, base_dir: &Path) -> Value {
+    let Some(html) = arguments
+        .get("html")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return arguments;
+    };
+    let prepared = prepare_html(&html, base_dir);
+    emit_preflight(&prepared);
+    arguments["html"] = Value::String(prepared.html);
+    arguments
 }
 
 fn settle(ms: u64) {
@@ -1423,6 +1453,27 @@ mod tests {
         assert_eq!(
             artboard_dimensions(ArtboardSize::Mobile, Some(400), None),
             (400, 844)
+        );
+    }
+
+    #[test]
+    fn artboard_dimensions_are_sent_as_pixel_strings() {
+        let arguments = artboard_arguments("Phone", ArtboardSize::Desktop, Some(390), Some(844));
+        assert_eq!(arguments["name"], "Phone");
+        assert_eq!(arguments["styles"]["width"], "390px");
+        assert_eq!(arguments["styles"]["height"], "844px");
+
+        let arguments = artboard_arguments("Pad", ArtboardSize::Tablet, None, None);
+        assert_eq!(arguments["styles"]["width"], "768px");
+        assert_eq!(arguments["styles"]["height"], "1024px");
+    }
+
+    #[test]
+    fn preflight_leaves_non_html_arguments_untouched() {
+        let arguments = json!({ "nodeId": "1-2" });
+        assert_eq!(
+            preflight_html_argument(arguments.clone(), Path::new("/base")),
+            arguments
         );
     }
 

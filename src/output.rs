@@ -335,9 +335,12 @@ fn resolve_output_path(requested_path: &Path, mime_type: &str) -> Result<PathBuf
         .context("output file extension is not valid UTF-8")?
         .to_ascii_lowercase();
     if !compatible.contains(&extension.as_str()) {
-        bail!(
-            "output extension .{extension} is incompatible with returned MIME type `{mime_type}`"
+        let corrected = requested_path.with_extension(preferred);
+        eprintln!(
+            "note: requested .{extension} but Paper returned `{mime_type}`; writing {} instead",
+            corrected.display()
         );
+        return Ok(corrected);
     }
 
     Ok(requested_path.to_owned())
@@ -543,8 +546,37 @@ mod tests {
     }
 
     #[test]
-    fn rejects_incompatible_extension() {
+    fn corrects_extension_on_mime_mismatch() {
         let directory = tempdir().unwrap();
+        let requested = directory.path().join("shot.jpg");
+        let corrected = directory.path().join("shot.png");
+        let prepared = prepare_tool_output(
+            image_result("image/png", PNG_DATA),
+            false,
+            Some(&requested),
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert!(!requested.exists());
+        assert_eq!(
+            fs::read(&corrected).unwrap(),
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+        let PreparedOutput::Json(metadata) = prepared else {
+            panic!("expected JSON metadata");
+        };
+        assert_eq!(metadata["path"], corrected.to_string_lossy().as_ref());
+        assert_eq!(metadata["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn corrected_path_keeps_overwrite_protection() {
+        let directory = tempdir().unwrap();
+        let corrected = directory.path().join("shot.png");
+        fs::write(&corrected, b"existing").unwrap();
+
         let error = prepare_tool_output(
             image_result("image/png", PNG_DATA),
             false,
@@ -553,7 +585,9 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("incompatible"));
+
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(fs::read(&corrected).unwrap(), b"existing");
     }
 
     #[test]

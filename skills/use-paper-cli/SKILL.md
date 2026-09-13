@@ -81,9 +81,9 @@ Use convenience commands first:
 
 `--file-id` is global and wins over `PAPER_FILE_ID`, which wins over the sticky
 state file. The CLI injects it as `fileId` only when the live tool schema
-accepts that argument. If the schema has no `fileId`, stderr notes that Paper
-will use its active file — session `open_file` from sticky state is the real
-fix. Do not copy node IDs from `inspect` into the user-facing reply.
+accepts that argument; otherwise it is skipped silently and the session
+`open_file` from sticky state targets the file. Do not copy node IDs from
+`inspect` into the user-facing reply.
 
 Default stdout unwraps the MCP envelope. `--raw` keeps it. `--compact` avoids
 PTY line wrapping; write huge payloads to files. `--select /pointer` and
@@ -190,9 +190,11 @@ Screenshot convenience targets are mutually exclusive:
 The CLI reports ambiguity with human-readable names and never chooses the first
 match. Use `--file-id` when resolving against a specific open file.
 
-The extension must match the returned MIME type. Omit the extension when the
-CLI should infer it. Parent directories are created automatically. Never add
-`--force` unless replacing that exact file is intended.
+Omit the extension when the CLI should infer it from the returned MIME type.
+If a given extension mismatches, the CLI corrects it, notes the final path on
+stderr, and reports it in the JSON result — no trial and error needed. Parent
+directories are created automatically. Never add `--force` unless replacing
+that exact file is intended.
 
 After writes, the CLI waits 200ms (`--settle 0` disables) before returning or
 capturing. The first screenshot after a write can still be empty.
@@ -223,6 +225,16 @@ paper --dry-run call <tool-name> '{"key":"value"}'
 
 Arguments for `paper call` must be a JSON object. Keep stdout available for
 machine-readable results; diagnostics and failures are written to stderr.
+
+Before any `write_html` payload is sent, the CLI runs an HTML preflight and
+reports to stderr. Local `<img>` paths are rewritten to the `paper-asset://`
+absolute URLs Paper requires (resolved against the HTML file's directory, or
+the working directory for stdin/inline payloads); base64 data-URI images are
+materialized to a temp asset file and rewritten the same way, since Paper
+silently renders data-URIs as 0×0 rects. Remote `https://` and `paper-gen://`
+URLs pass through. Heed stderr warnings for patterns Paper silently drops or
+flattens: empty `<span>` elements, `<span>` with `display: block` (use `<div>`
+instead), `display: grid` / `display: inline`, `margin`, and `<table>`.
 
 ### 5. Make focused changes
 
@@ -313,7 +325,8 @@ shown by the CLI.
   ran.
 - `--text` rejection: omit `--text` for structured JSON or use `--output` for
   one image.
-- MIME/extension mismatch: use a compatible extension or omit it for inference.
+- MIME/extension mismatch: the CLI corrects the extension automatically and
+  notes the final path on stderr; omitting the extension infers it instead.
 - Existing output file: choose another path or use `--force` only after
   confirming replacement.
 - Multiple returned images: keep structured JSON and handle each image

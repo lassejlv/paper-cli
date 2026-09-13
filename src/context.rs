@@ -339,10 +339,6 @@ impl ToolCatalog {
             .collect()
     }
 
-    pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
-    }
-
     pub fn has_property(&self, name: &str, property: &str) -> bool {
         self.tools
             .get(name)
@@ -371,26 +367,6 @@ pub fn missing_required_arguments(
         .filter(|key| !object.contains_key(key.as_str()))
         .cloned()
         .collect()
-}
-
-pub fn note_if_file_id_unused(name: &str, file_id: Option<&str>, catalog: &ToolCatalog) {
-    if let Some(note) = unused_file_id_note(name, file_id, catalog) {
-        eprintln!("{note}");
-    }
-}
-
-pub fn unused_file_id_note(
-    name: &str,
-    file_id: Option<&str>,
-    catalog: &ToolCatalog,
-) -> Option<String> {
-    if file_id.is_some() && catalog.contains(name) && !catalog.accepts_file_id(name) {
-        Some(format!(
-            "note: {name} does not accept fileId; Paper will use its active file"
-        ))
-    } else {
-        None
-    }
 }
 
 pub fn stick_open_file(tools: &mut impl PaperTools, file_id: &str) -> Result<()> {
@@ -1671,22 +1647,6 @@ mod tests {
         assert_eq!(
             apply_file_id(json!({}), "list_files", Some("file-1"), &catalog),
             json!({})
-        );
-    }
-
-    #[test]
-    fn unused_file_id_note_for_tools_without_file_id() {
-        let mut tools = MockTools::new(vec!["get_font_family_info", "get_basic_info"], vec![]);
-        let catalog = ToolCatalog::load(&mut tools).unwrap();
-        assert_eq!(
-            unused_file_id_note("get_font_family_info", Some("file-1"), &catalog).as_deref(),
-            Some(
-                "note: get_font_family_info does not accept fileId; Paper will use its active file"
-            )
-        );
-        assert_eq!(
-            unused_file_id_note("get_basic_info", Some("file-1"), &catalog),
-            None
         );
     }
 

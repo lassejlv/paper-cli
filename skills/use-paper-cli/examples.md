@@ -213,7 +213,9 @@ If the expected format is unknown, omit the extension:
 paper screenshot <node-id> --output captures/current-state
 ```
 
-The CLI adds a supported extension from the returned MIME type.
+The CLI adds a supported extension from the returned MIME type. A mismatched
+extension is corrected the same way (for example `shot.png` becomes `shot.jpg`
+for JPEG data) with a stderr note — no trial and error needed.
 
 To replace an existing capture only after confirming the path:
 
@@ -334,6 +336,27 @@ paper call write_html @/tmp/paper-write-html.json
 Then inspect returned nodes, capture the changed region, and call
 `finish_working_on_nodes`. Do not add several unrelated page sections in one
 `write_html` call.
+
+### Embedding local images
+
+Reference the file by path in the HTML; the CLI rewrites it to the
+`paper-asset://` absolute URL Paper requires, resolved against the HTML file's
+directory:
+
+```html
+<img src="assets/photo.jpg" style="width: 320px" layer-name="Photo" />
+```
+
+```sh
+paper html /tmp/card/hero.html --into "Test — Desktop"
+```
+
+Remote `https://` URLs and `paper-gen://` URLs need no rewriting. Base64
+data-URIs are materialized to a temp asset automatically, since Paper renders
+them as 0×0 rects. Watch stderr for preflight warnings: empty `<span>`
+elements are dropped by Paper, `<span>` with `display: block` is flattened
+into the parent text (use `<div>`), and `display: grid`, `display: inline`,
+`margin`, and `<table>` are unsupported.
 
 ## 10. Work with comments
 
