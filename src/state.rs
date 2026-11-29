@@ -96,6 +96,44 @@ pub fn active_file_path() -> PathBuf {
     state_dir().join("active-file")
 }
 
+pub fn active_endpoint_path() -> PathBuf {
+    state_dir().join("active-endpoint")
+}
+
+pub fn read_active_endpoint() -> Result<Option<String>> {
+    let path = active_endpoint_path();
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let contents =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let endpoint = contents.trim();
+    if endpoint.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(endpoint.to_owned()))
+    }
+}
+
+pub fn write_active_endpoint(endpoint: &str) -> Result<()> {
+    let path = active_endpoint_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+    }
+    fs::write(&path, format!("{}\n", endpoint.trim()))
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+pub fn clear_active_endpoint() -> Result<()> {
+    let path = active_endpoint_path();
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("failed to clear {}", path.display())),
+    }
+}
+
 pub(crate) fn state_dir() -> PathBuf {
     if let Ok(dir) = env::var("PAPER_STATE_DIR") {
         let dir = dir.trim();
@@ -207,5 +245,22 @@ pub(crate) mod tests {
         clear_active_file().unwrap();
         assert_eq!(read_active_file().unwrap(), None);
         clear_active_file().unwrap();
+    }
+
+    #[test]
+    fn write_read_and_clear_active_endpoint() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let directory = tempdir().unwrap();
+        let _state = EnvGuard::set("PAPER_STATE_DIR", directory.path().to_str().unwrap());
+
+        assert_eq!(read_active_endpoint().unwrap(), None);
+        write_active_endpoint(" https://mcp.paper.design ").unwrap();
+        assert_eq!(
+            read_active_endpoint().unwrap().as_deref(),
+            Some("https://mcp.paper.design")
+        );
+        clear_active_endpoint().unwrap();
+        assert_eq!(read_active_endpoint().unwrap(), None);
+        clear_active_endpoint().unwrap();
     }
 }

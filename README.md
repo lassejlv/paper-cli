@@ -96,29 +96,36 @@ Paper's hosted Remote MCP server requires OAuth sign-in first:
 
 ```sh
 paper login
-paper --remote status --short
-paper --remote files
-paper --remote use 01M0YQM4F9KY2YBG2MFCP1J27Q
-paper --remote inspect
+paper status --short
+paper files
+paper use 01M0YQM4F9KY2YBG2MFCP1J27Q
+paper inspect
 ```
 
 `paper login` discovers Paper's OAuth endpoints from `https://mcp.paper.design`,
 registers a dynamic PKCE client, opens your browser to sign in (pass
-`--no-browser` in headless environments to print only the URL), and stores the
-OAuth tokens in `$XDG_STATE_HOME/paper-cli/auth.json` (mode `0600` on Unix).
-Expired access tokens refresh automatically when a refresh token is present.
+`--no-browser` in headless environments to print only the URL), stores the
+OAuth tokens in `$XDG_STATE_HOME/paper-cli/auth.json` (mode `0600` on Unix),
+and remembers `https://mcp.paper.design` as the active endpoint in
+`$XDG_STATE_HOME/paper-cli/active-endpoint`. Subsequent commands target Remote
+MCP automatically with no extra flags. Expired access tokens refresh
+automatically when a refresh token is present.
 
-Check auth status or sign out:
+Switch between local Paper Desktop and Remote MCP, check auth status, or sign
+out:
 
 ```sh
+paper --local status --short   # override for one command
+paper --remote status --short  # override for one command
+paper use --local              # switch remembered default back to Paper Desktop
+paper use --remote             # switch remembered default back to Remote MCP
 paper login --status
-paper logout
+paper logout                   # removes credentials and resets default to Paper Desktop
 ```
 
-Pass `--remote` on any command to target `https://mcp.paper.design`, or set
-`PAPER_MCP_URL=https://mcp.paper.design` (and optionally `PAPER_TOKEN` for
-non-interactive environments). Remote credentials are keyed per endpoint and
-are never sent to local Paper Desktop.
+You can also set `PAPER_MCP_URL=https://mcp.paper.design` (and optionally
+`PAPER_TOKEN` for non-interactive environments). Remote credentials are keyed
+per endpoint and are never sent to local Paper Desktop.
 
 ## Check connectivity
 

@@ -17,14 +17,16 @@ paper inspect --file-id <file-id> --page-id <page-id>
 ```
 
 For Paper's hosted Remote MCP server (`https://mcp.paper.design`), sign in once
-and pass `--remote` (or set `PAPER_MCP_URL=https://mcp.paper.design`):
+with `paper login` — the CLI remembers Remote MCP as the default endpoint until
+you run `paper use --local` or `paper logout` (use `--local` or `--remote` to
+override for a single command):
 
 ```sh
 paper login
 paper login --status
-paper --remote files
-paper --remote use <file-id>
-paper --remote inspect
+paper files
+paper use <file-id>
+paper inspect
 ```
 
 Do not continue with a mutation if `fileOpen` is false or the reported file,

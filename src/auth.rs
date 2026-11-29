@@ -276,10 +276,12 @@ pub fn login(endpoint: &str, no_browser: bool, timeout: Duration) -> Result<Valu
         scope: token_response.scope,
     };
     write_stored_auth(&stored)?;
+    crate::state::write_active_endpoint(&stored.endpoint)?;
 
     Ok(json!({
         "authenticated": true,
         "endpoint": stored.endpoint,
+        "defaultEndpoint": true,
         "issuer": stored.issuer,
         "expiresAt": stored.expires_at,
         "hasRefreshToken": stored.refresh_token.is_some(),
@@ -290,6 +292,11 @@ pub fn login(endpoint: &str, no_browser: bool, timeout: Duration) -> Result<Valu
 pub fn logout(endpoint: &str, timeout: Duration) -> Result<Value> {
     let normalized = normalize_endpoint(endpoint);
     let existing = remove_stored_auth(&normalized)?;
+    if let Ok(Some(active)) = crate::state::read_active_endpoint()
+        && normalize_endpoint(&active) == normalized
+    {
+        crate::state::clear_active_endpoint()?;
+    }
     if let Some(stored) = &existing
         && let Some(revocation_endpoint) = stored.revocation_endpoint.as_deref()
         && let Ok(http) = Client::builder().timeout(timeout).build()

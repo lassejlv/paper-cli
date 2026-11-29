@@ -42,13 +42,17 @@ const DEFAULT_SETTLE_MS: u64 = 200;
 #[derive(Debug, Parser)]
 #[command(name = "paper", version, about)]
 struct Cli {
-    /// Paper Streamable HTTP MCP endpoint (defaults to local Paper Desktop, or https://mcp.paper.design with --remote).
+    /// Paper Streamable HTTP MCP endpoint (defaults to local Paper Desktop, or the remembered endpoint after `paper login`).
     #[arg(long, global = true, env = "PAPER_MCP_URL")]
     url: Option<String>,
 
     /// Connect to Paper's hosted Remote MCP server (https://mcp.paper.design).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "local")]
     remote: bool,
+
+    /// Connect to local Paper Desktop (http://127.0.0.1:29979/mcp), overriding remembered remote mode.
+    #[arg(long, global = true, conflicts_with = "remote")]
+    local: bool,
 
     /// Per-request timeout in seconds.
     #[arg(long, global = true, default_value_t = 120)]
@@ -100,11 +104,24 @@ impl Cli {
     }
 
     fn endpoint(&self) -> String {
+        if self.local {
+            return DEFAULT_ENDPOINT.to_owned();
+        }
         if self.remote {
             return auth::REMOTE_ENDPOINT.to_owned();
         }
         if let Some(url) = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
             return url.to_owned();
+        }
+        if let Ok(Some(saved)) = state::read_active_endpoint() {
+            return saved;
+        }
+        if auth::read_stored_auth(auth::REMOTE_ENDPOINT)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return auth::REMOTE_ENDPOINT.to_owned();
         }
         DEFAULT_ENDPOINT.to_owned()
     }
@@ -146,10 +163,9 @@ enum Command {
     /// Update this CLI and the globally installed use-paper-cli skill.
     Upgrade,
 
-    /// Remember a Paper file ID for later `paper` processes.
+    /// Remember a Paper file ID and/or endpoint (--remote or --local) for later `paper` processes.
     #[command(group(
         ArgGroup::new("use_target")
-            .required(true)
             .multiple(false)
             .args(["file_id", "clear"])
     ))]
@@ -411,7 +427,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if let Command::Use { file_id, clear } = &cli.command {
-        return run_use(file_id.as_deref(), *clear, cli.compact);
+        return run_use(&cli, file_id.as_deref(), *clear);
     }
 
     let endpoint = cli.endpoint();
@@ -669,21 +685,40 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn run_use(file_id: Option<&str>, clear: bool, compact: bool) -> Result<()> {
+fn run_use(cli: &Cli, file_id: Option<&str>, clear: bool) -> Result<()> {
+    let endpoint_override = if cli.remote {
+        Some(auth::REMOTE_ENDPOINT)
+    } else if cli.local {
+        Some(DEFAULT_ENDPOINT)
+    } else {
+        None
+    };
+
+    if endpoint_override.is_none() && file_id.is_none() && !clear {
+        bail!("pass a file ID, --clear, --remote, or --local");
+    }
+
+    let mut output = Map::new();
+    if let Some(endpoint) = endpoint_override {
+        state::write_active_endpoint(endpoint)?;
+        output.insert("endpoint".into(), Value::String(endpoint.to_owned()));
+        output.insert(
+            "endpointSource".into(),
+            Value::String(FileSource::State.as_str().to_owned()),
+        );
+    }
     if clear {
         state::clear_active_file()?;
-        print_json(&json!({ "cleared": true }), compact)?;
-        return Ok(());
+        output.insert("cleared".into(), Value::Bool(true));
+    } else if let Some(file_id) = file_id {
+        state::write_active_file(file_id)?;
+        output.insert("fileId".into(), Value::String(file_id.to_owned()));
+        output.insert(
+            "source".into(),
+            Value::String(FileSource::State.as_str().to_owned()),
+        );
     }
-    let file_id = file_id.context("pass a file ID or --clear")?;
-    state::write_active_file(file_id)?;
-    print_json(
-        &json!({
-            "fileId": file_id,
-            "source": FileSource::State.as_str()
-        }),
-        compact,
-    )
+    print_json(&Value::Object(output), cli.compact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1744,12 +1779,65 @@ mod tests {
 
     #[test]
     fn remote_and_auth_commands_parse_and_resolve_endpoints() {
+        let _lock = state::tests::ENV_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let prev_state = env::var("PAPER_STATE_DIR").ok();
+        let prev_url = env::var("PAPER_MCP_URL").ok();
+        unsafe {
+            env::set_var("PAPER_STATE_DIR", directory.path());
+            env::remove_var("PAPER_MCP_URL");
+        }
+
         let local = Cli::try_parse_from(["paper", "status"]).unwrap();
         assert_eq!(local.endpoint(), DEFAULT_ENDPOINT);
 
         let remote = Cli::try_parse_from(["paper", "--remote", "inspect"]).unwrap();
         assert!(remote.remote);
         assert_eq!(remote.endpoint(), auth::REMOTE_ENDPOINT);
+
+        // Remembered endpoint in state becomes the default across commands.
+        state::write_active_endpoint(auth::REMOTE_ENDPOINT).unwrap();
+        assert_eq!(local.endpoint(), auth::REMOTE_ENDPOINT);
+
+        // --local overrides a remembered remote endpoint for one command.
+        let local_flag = Cli::try_parse_from(["paper", "--local", "status"]).unwrap();
+        assert!(local_flag.local);
+        assert_eq!(local_flag.endpoint(), DEFAULT_ENDPOINT);
+
+        // Stored remote credentials without an explicit active-endpoint file also default to remote.
+        state::clear_active_endpoint().unwrap();
+        auth::write_stored_auth(&auth::StoredAuth {
+            endpoint: auth::REMOTE_ENDPOINT.into(),
+            resource: auth::REMOTE_ENDPOINT.into(),
+            issuer: Some("https://login.paper.design".into()),
+            token_endpoint: "https://login.paper.design/oauth2/token".into(),
+            revocation_endpoint: None,
+            client_id: "client-1".into(),
+            client_secret: None,
+            access_token: "token-1".into(),
+            refresh_token: None,
+            expires_at: None,
+            scope: None,
+        })
+        .unwrap();
+        assert_eq!(local.endpoint(), auth::REMOTE_ENDPOINT);
+
+        // Explicitly choosing `paper use --local` switches default back to Desktop while staying logged in.
+        state::write_active_endpoint(DEFAULT_ENDPOINT).unwrap();
+        assert_eq!(local.endpoint(), DEFAULT_ENDPOINT);
+
+        let use_remote = Cli::try_parse_from(["paper", "use", "--remote"]).unwrap();
+        assert!(use_remote.remote);
+        assert!(matches!(
+            use_remote.command,
+            Command::Use {
+                file_id: None,
+                clear: false
+            }
+        ));
+
+        let use_local = Cli::try_parse_from(["paper", "use", "--local"]).unwrap();
+        assert!(use_local.local);
 
         let custom = Cli::try_parse_from([
             "paper",
@@ -1814,5 +1902,16 @@ mod tests {
                 clone_file_id: Some(ref clone)
             } if name == "Copy" && parent == "folder-1" && clone == "src-1"
         ));
+
+        unsafe {
+            match prev_state {
+                Some(v) => env::set_var("PAPER_STATE_DIR", v),
+                None => env::remove_var("PAPER_STATE_DIR"),
+            }
+            match prev_url {
+                Some(v) => env::set_var("PAPER_MCP_URL", v),
+                None => env::remove_var("PAPER_MCP_URL"),
+            }
+        }
     }
 }

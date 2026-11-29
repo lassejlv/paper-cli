@@ -28,13 +28,15 @@ open` or `paper use`, so later commands target that file automatically.
    cargo install --git https://github.com/lassejlv/paper-cli --locked
    ```
 
-3. Choose local Paper Desktop (default) or Paper Remote MCP (`--remote`):
+3. Choose local Paper Desktop or Paper Remote MCP:
    - **Local Paper Desktop**: Paper Desktop must be running with a Paper file
-     open (`http://127.0.0.1:29979/mcp`).
+     open (`http://127.0.0.1:29979/mcp`). Pass `--local` (or `paper use --local`)
+     to override a remembered remote endpoint.
    - **Remote MCP (`https://mcp.paper.design`)**: The user must sign in first
-     with `paper login` (or provide `PAPER_TOKEN`), then pass `--remote` (or
-     set `PAPER_MCP_URL=https://mcp.paper.design`). Check sign-in state with
-     `paper login --status`.
+     with `paper login` (or provide `PAPER_TOKEN`). `paper login` remembers
+     `https://mcp.paper.design` as the default endpoint so follow-up commands
+     do not need `--remote`; `paper logout` resets the default back to local
+     Desktop. Check sign-in state with `paper login --status`.
 4. Establish context with one command:
 
    ```sh
@@ -47,8 +49,9 @@ open` or `paper use`, so later commands target that file automatically.
    continue with mutations until the reported file, page, and selection match
    the request.
 
-The default endpoint is `http://127.0.0.1:29979/mcp`. Pass `--remote` for
-`https://mcp.paper.design`, or `--url` / `PAPER_MCP_URL` for another endpoint.
+The default endpoint is `http://127.0.0.1:29979/mcp`, or the remembered
+endpoint after `paper login` / `paper use --remote` / `paper use --local`.
+Override per command with `--local`, `--remote`, `--url`, or `PAPER_MCP_URL`.
 
 ## Core rule: discover, then call
 
@@ -71,9 +74,9 @@ as a fallback when `paper html` / `batch` `htmlFile` cannot carry the payload.
 
 Use convenience commands first:
 
-- `paper login [--no-browser] [--status]` / `paper logout` (Remote MCP OAuth)
+- `paper login [--no-browser] [--status]` / `paper logout` (Remote MCP OAuth; remembers remote endpoint)
 - `paper inspect [--file-id <id>] [--page-id <id>]`
-- `paper use <id>` / `paper use --clear`
+- `paper use <id>` / `paper use --clear` / `paper use --remote` / `paper use --local`
 - `paper html <file|-> --into <name> [--mode insert-children] [--page-id <id>]`
 - `paper tree [target] [--depth N] [--page-id <id>]`
 - `paper batch @steps.json`
