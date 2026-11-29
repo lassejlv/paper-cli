@@ -7,25 +7,37 @@ schema. Prefer `inspect` / `use` / `html` / `tree` / `batch` over `@file` JSON.
 ## 1. Check connectivity and active context
 
 Use `paper inspect` as the default first call. It returns connection details,
-open/recent files, `fileSource`, and the current file, page, artboards, and
-selection with IDs in one session:
+open/recent files, `fileSource`, and the current file, page, `pages`,
+`fontFamilies`, artboards, and selection with IDs in one session:
 
 ```sh
 paper inspect
 paper use <file-id>
-paper inspect --file-id <file-id>
+paper inspect --file-id <file-id> --page-id <page-id>
+```
+
+For Paper's hosted Remote MCP server (`https://mcp.paper.design`), sign in once
+and pass `--remote` (or set `PAPER_MCP_URL=https://mcp.paper.design`):
+
+```sh
+paper login
+paper login --status
+paper --remote files
+paper --remote use <file-id>
+paper --remote inspect
 ```
 
 Do not continue with a mutation if `fileOpen` is false or the reported file,
 page, or selection is not the user's intended target. If `fileOpen` is false,
 use the `open` field, `paper open <file-id>`, or `paper use <file-id>` and
-inspect again. Google Fonts need no `get_font_family_info`. Call that tool only
-for local families, and only after `fileOpen` is true. Keep node IDs out of the
-user-facing reply.
+inspect again. Call `get_font_family_info` before your first typographic styling
+in a session, preferring families already listed in `inspect`. Keep node IDs
+out of the user-facing reply.
 
 `paper doctor` is the diagnostics dump (CLI version, endpoint, file state,
-skill path). `paper status --short` remains a connectivity-only health check.
-`paper context --short` is the human-facing summary without raw node IDs.
+remote auth status, skill path). `paper status --short` remains a
+connectivity-only health check. `paper context --short` is the human-facing
+summary without raw node IDs.
 
 ## 2. List files and open one explicitly
 

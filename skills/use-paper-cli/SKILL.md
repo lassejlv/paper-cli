@@ -1,18 +1,17 @@
 ---
 name: use-paper-cli
-description: Operates Paper Desktop through the paper Rust CLI when native MCP access is unavailable. Use paper inspect, use, html, tree, and batch as the default workflow; paper call/schema remain available for any live Paper tool. Use when an agent needs to inspect, create, edit, comment on, capture, export, or otherwise work with Paper design files from shell commands.
+description: Operates Paper Desktop and Paper Remote MCP (https://mcp.paper.design) through the paper Rust CLI when native MCP access is unavailable. Use paper inspect, use, html, tree, and batch as the default workflow; paper login/logout handle remote OAuth; paper call/schema remain available for any live Paper tool. Use when an agent needs to inspect, create, edit, comment on, capture, export, or otherwise work with Paper design files from shell commands.
 ---
 
 # Use Paper CLI
 
-Use `paper` as a generic, schema-driven bridge to Paper Desktop's live MCP
-server. Paper's live tool catalog and schemas are authoritative; never rely on
-a remembered argument shape.
+Use `paper` as a generic, schema-driven bridge to Paper Desktop's local MCP
+server or Paper's hosted Remote MCP server (`https://mcp.paper.design`). Paper's
+live tool catalog and schemas are authoritative; never rely on a remembered
+argument shape.
 
 Each `paper` process is a **new MCP session**. Remember the file with `paper
-open` or `paper use`, then later commands reopen it in that process. Do not
-expect `paper open` in one invocation to stick for the next unless state was
-written.
+open` or `paper use`, so later commands target that file automatically.
 
 ## Preconditions
 
@@ -29,20 +28,27 @@ written.
    cargo install --git https://github.com/lassejlv/paper-cli --locked
    ```
 
-3. Paper Desktop must be running. A Paper file must be open for design tools.
+3. Choose local Paper Desktop (default) or Paper Remote MCP (`--remote`):
+   - **Local Paper Desktop**: Paper Desktop must be running with a Paper file
+     open (`http://127.0.0.1:29979/mcp`).
+   - **Remote MCP (`https://mcp.paper.design`)**: The user must sign in first
+     with `paper login` (or provide `PAPER_TOKEN`), then pass `--remote` (or
+     set `PAPER_MCP_URL=https://mcp.paper.design`). Check sign-in state with
+     `paper login --status`.
 4. Establish context with one command:
 
    ```sh
    paper inspect
    ```
 
-   Prefer `paper use <id>` after a successful open so later processes stick the
-   same file. If inspect reports `fileOpen: false`, open a file (`paper open`
-   or the `open` field) or `paper use <id>`, then inspect again. Do not continue
-   with mutations until the reported file, page, and selection match the request.
+   Prefer `paper use <id>` after choosing or opening a file so later processes
+   target the same file. If inspect reports `fileOpen: false`, open or select a
+   file (`paper open <id>` or `paper use <id>`), then inspect again. Do not
+   continue with mutations until the reported file, page, and selection match
+   the request.
 
-The default endpoint is `http://127.0.0.1:29979/mcp`. Use `--url` or
-`PAPER_MCP_URL` only when the user has configured another endpoint.
+The default endpoint is `http://127.0.0.1:29979/mcp`. Pass `--remote` for
+`https://mcp.paper.design`, or `--url` / `PAPER_MCP_URL` for another endpoint.
 
 ## Core rule: discover, then call
 
@@ -65,28 +71,31 @@ as a fallback when `paper html` / `batch` `htmlFile` cannot carry the payload.
 
 Use convenience commands first:
 
-- `paper inspect [--file-id <id>]`
+- `paper login [--no-browser] [--status]` / `paper logout` (Remote MCP OAuth)
+- `paper inspect [--file-id <id>] [--page-id <id>]`
 - `paper use <id>` / `paper use --clear`
-- `paper html <file|-> --into <name> [--mode insert-children]`
-- `paper tree [target] [--depth N]`
+- `paper html <file|-> --into <name> [--mode insert-children] [--page-id <id>]`
+- `paper tree [target] [--depth N] [--page-id <id>]`
 - `paper batch @steps.json`
-- `paper new <name> --open`
-- `paper artboard <name> --size desktop|tablet|mobile`
+- `paper new <name> [--open] [--parent-id <folder-id>] [--clone-file-id <id>]`
+- `paper artboard <name> --size desktop|tablet|mobile [--page-id <id>]`
 - `paper doctor`
 - `paper status --short`
-- `paper context --short [--file-id <id>]`
-- `paper files [--limit 50] [--names]`
+- `paper context --short [--file-id <id>] [--page-id <id>]`
+- `paper files [--limit 50] [--names] [--parent-id <folder-id>] [--include-archived]`
 - `paper open <file-id-or-url> [--page-id <id>]`
-- `paper screenshot <target> --output <path> [--scale 1] [--file-id <id>] [--force]`
+- `paper screenshot <target> --output <path> [--scale 1] [--file-id <id>] [--page-id <id>] [--force]`
 
 `--file-id` is global and wins over `PAPER_FILE_ID`, which wins over the sticky
-state file. The CLI injects it as `fileId` only when the live tool schema
-accepts that argument; otherwise it is skipped silently and the session
-`open_file` from sticky state targets the file. Do not copy node IDs from
-`inspect` into the user-facing reply.
+state file. For Paper Desktop 0.5.19+ tools that require `fileId`, the CLI
+injects it automatically (falling back to the foreground active desktop tab
+when unset). Pass `--page-id <id>` globally to target a specific page without
+switching the user's canvas. Do not copy node IDs from `inspect` into the
+user-facing reply.
 
-Default stdout unwraps the MCP envelope. `--raw` keeps it. `--compact` avoids
-PTY line wrapping; write huge payloads to files. `--select /pointer` and
+Default stdout unwraps Paper's MCP envelope (stripping Paper 0.5.19's leading
+file-context metadata block). `--raw` keeps the full envelope. `--compact`
+avoids PTY line wrapping; write huge payloads to files. `--select /pointer` and
 `--print ids` (`--quiet`) trim unwrapped `call` / `html` / `batch` results.
 Failures print one JSON object to stderr (`code`, `tool`, `message`, `hint`)
 and exit nonzero.
@@ -243,14 +252,15 @@ When the user authorizes design changes:
 1. Read the mutation tool's current schema (`paper tools --schemas` for a
    compact catalog).
 2. Respect tool annotations such as `readOnlyHint` and `destructiveHint`.
-3. Google Fonts need no `get_font_family_info`; `write_html` already accepts
-   them. Call `get_font_family_info` only for **local** families, and only after
-   `inspect` shows `fileOpen: true` (or after `open` / `use` has set state).
-   Never retry it as session init.
-4. Prefer targeted text/style/move/duplicate operations over rewriting a large
+3. Call `get_font_family_info` before your first typographic styling in a
+   session (per Paper's instructions). Prefer font families already listed in
+   `inspect` / `get_basic_info` unless the user specifies otherwise.
+4. Prefer targeted text/style/move/duplicate operations (`set_text_content`,
+   `update_styles`, `move_nodes`, `duplicate_nodes`) over rewriting a large
    subtree.
 5. Keep each `write_html` / `paper html` call to one coherent visual group.
-6. Preserve unrelated nodes and existing design tokens.
+6. Preserve unrelated nodes and reuse existing design tokens (`get_tokens`,
+   `create_tokens`, `set_tokens`).
 7. Verify returned node information rather than trusting remembered node IDs.
 
 Before deleting a node because its parent appears wrong, call `get_node_info`
@@ -309,14 +319,20 @@ shown by the CLI.
 
 ## Error handling
 
-- Connection failure: confirm Paper Desktop is running and a file is open, then
-  retry `paper inspect`, `paper doctor`, or `paper status --short`.
+- Authentication failure (`AUTH_REQUIRED`): when using `--remote`
+  (`https://mcp.paper.design`), ask the user to sign in with `paper login`
+  (or `paper login --no-browser`), check `paper login --status`, then retry.
+- Connection failure: confirm Paper Desktop is running (or pass `--remote`
+  after `paper login`), then retry `paper inspect`, `paper doctor`, or `paper
+  status --short`.
 - `inspect` reports `fileOpen: false`: run the `open` command from that JSON, or
   `paper use <id>`, then inspect again. Do not call design tools yet.
 - A tool fails with `NO_FILE_OPEN`: run `paper open` / `paper use` / `paper
   inspect`, then retry. Do not retry the same tool while no file is open.
-- Multiple open files: pass `--file-id` or `paper use`. `inspect` lists names
-  when Paper marks more than one file as open.
+- Multiple open files: pass `--file-id` or `paper use`. On Paper Desktop
+  0.5.19+, `inspect` automatically targets the foreground `active: true` tab
+  and lists all open tabs in `files`; when no unique active tab exists,
+  `inspect` lists the open names and fails without guessing.
 - Unknown tool: run `paper tools --names`; the catalog may have changed.
 - Invalid arguments: run `paper schema <tool-name>` again, or `--dry-run`, and
   rebuild the JSON.

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::mcp::McpClient;
+use crate::output::{extract_tree_text, paper_meta_file_id, payload_content};
 
 pub trait PaperTools {
     fn list_tools(&mut self) -> Result<Vec<Value>>;
@@ -32,18 +33,36 @@ pub fn capture_screenshot(
     tools: &mut impl PaperTools,
     target: ScreenshotTarget,
     file_id: Option<&str>,
+    page_id: Option<&str>,
     scale: Option<f64>,
 ) -> Result<Value> {
-    let node_id = match target {
-        ScreenshotTarget::NodeId(node_id) => node_id,
+    let (node_id, effective_file_id) = match target {
+        ScreenshotTarget::NodeId(node_id) => {
+            if let Some(file_id) = file_id {
+                (node_id, Some(file_id.to_owned()))
+            } else {
+                let catalog = ToolCatalog::load(tools)?;
+                let resolved = if catalog.requires_file_id("get_screenshot") {
+                    Some(resolve_active_file_id(tools, &catalog)?)
+                } else {
+                    None
+                };
+                (node_id, resolved)
+            }
+        }
         target => {
             let catalog = ToolCatalog::load(tools)?;
             catalog.require("get_screenshot")?;
-            resolve_screenshot_target(tools, &catalog, target, file_id)?
+            let (node_id, mut resolved_file_id) =
+                resolve_screenshot_target(tools, &catalog, target, file_id, page_id)?;
+            if resolved_file_id.is_none() && catalog.requires_file_id("get_screenshot") {
+                resolved_file_id = Some(resolve_active_file_id(tools, &catalog)?);
+            }
+            (node_id, resolved_file_id)
         }
     };
 
-    let mut arguments = context_arguments(file_id);
+    let mut arguments = context_arguments(effective_file_id.as_deref(), None);
     arguments.insert("nodeId".into(), Value::String(node_id));
     if let Some(scale) = scale {
         arguments.insert("scale".into(), json!(scale));
@@ -51,14 +70,24 @@ pub fn capture_screenshot(
     tools.call_tool("get_screenshot", Value::Object(arguments))
 }
 
-pub fn read_context(tools: &mut impl PaperTools, file_id: Option<&str>) -> Result<PaperContext> {
+pub fn read_context(
+    tools: &mut impl PaperTools,
+    file_id: Option<&str>,
+    page_id: Option<&str>,
+) -> Result<PaperContext> {
     let catalog = ToolCatalog::load(tools)?;
     catalog.require("get_basic_info")?;
     catalog.require("get_selection")?;
 
-    let basic_raw = tools.call_tool("get_basic_info", Value::Object(context_arguments(file_id)))?;
-    let selection_raw =
-        tools.call_tool("get_selection", Value::Object(context_arguments(file_id)))?;
+    let basic_page_id = page_id.filter(|_| catalog.accepts_page_id("get_basic_info"));
+    let basic_raw = tools.call_tool(
+        "get_basic_info",
+        Value::Object(context_arguments(file_id, basic_page_id)),
+    )?;
+    let selection_raw = tools.call_tool(
+        "get_selection",
+        Value::Object(context_arguments(file_id, None)),
+    )?;
     let basic = BasicInfo::parse(&basic_raw)?;
     let selection = Selection::parse(&selection_raw)?;
 
@@ -73,17 +102,29 @@ pub fn read_context(tools: &mut impl PaperTools, file_id: Option<&str>) -> Resul
 pub fn inspect(
     tools: &mut impl PaperTools,
     file_id: Option<&str>,
+    page_id: Option<&str>,
     file_source: crate::state::FileSource,
 ) -> Result<Value> {
     let catalog = ToolCatalog::load(tools)?;
-    catalog.require("list_files")?;
+    let list_tool = catalog.file_list_tool()?;
     catalog.require("get_basic_info")?;
-    catalog.require("get_selection")?;
 
-    let files = list_paper_files(tools)?;
+    let files = list_paper_files_with_tool(tools, list_tool)?;
     require_file_id_if_ambiguous(&files, file_id)?;
 
-    let basic = match call_basic_info(tools, file_id) {
+    if file_id.is_none() && catalog.requires_file_id("get_basic_info") {
+        return Ok(inspect_output(
+            false,
+            files,
+            None,
+            None,
+            file_id,
+            file_source,
+        ));
+    }
+
+    let basic_page_id = page_id.filter(|_| catalog.accepts_page_id("get_basic_info"));
+    let basic = match call_basic_info(tools, file_id, basic_page_id) {
         Ok(basic) => basic,
         Err(error) if file_id.is_none() && is_no_file_open(&error) => {
             return Ok(inspect_output(
@@ -97,7 +138,15 @@ pub fn inspect(
         }
         Err(error) => return Err(error),
     };
-    let selection = call_selection(tools, file_id)?;
+    let effective_file_id = file_id.or(basic.file_id.as_deref());
+    let selection = if catalog.has_tool("get_selection") {
+        call_selection(tools, effective_file_id)?
+    } else {
+        Selection {
+            file_id: effective_file_id.map(str::to_owned),
+            nodes: Vec::new(),
+        }
+    };
     Ok(inspect_output(
         true,
         files,
@@ -134,8 +183,129 @@ pub fn apply_file_id(
     }
 }
 
+pub fn apply_page_id(
+    mut arguments: Value,
+    name: &str,
+    page_id: Option<&str>,
+    catalog: &ToolCatalog,
+) -> Value {
+    let Some(page_id) = page_id else {
+        return arguments;
+    };
+    if !catalog.accepts_page_id(name) {
+        return arguments;
+    }
+    let Some(object) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    if !object.contains_key("pageId") {
+        object.insert("pageId".into(), Value::String(page_id.to_owned()));
+    }
+    arguments
+}
+
+/// Ensure a tool that requires `fileId` receives one. If `arguments` already
+/// includes `fileId` or `file_id` is set, no extra tool call is made.
+/// Otherwise, for Paper Desktop 0.5.19+ where most tools require `fileId`,
+/// resolves the active open file's ID from Paper Desktop.
+pub fn ensure_file_id(
+    tools: &mut impl PaperTools,
+    catalog: &ToolCatalog,
+    name: &str,
+    arguments: Value,
+    file_id: Option<&str>,
+) -> Result<(Value, Option<String>)> {
+    if arguments
+        .get("fileId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+    {
+        return Ok((arguments, None));
+    }
+    if let Some(id) = file_id {
+        return Ok((
+            apply_file_id(arguments, name, Some(id), catalog),
+            Some(id.to_owned()),
+        ));
+    }
+    if catalog.requires_file_id(name) {
+        let active_id = resolve_active_file_id(tools, catalog)?;
+        let arguments = apply_file_id(arguments, name, Some(&active_id), catalog);
+        return Ok((arguments, Some(active_id)));
+    }
+    Ok((arguments, None))
+}
+
+pub fn resolve_active_file_id(
+    tools: &mut impl PaperTools,
+    catalog: &ToolCatalog,
+) -> Result<String> {
+    if catalog.has_tool("get_basic_info") {
+        let basic = call_basic_info(tools, None, None)?;
+        if let Some(id) = basic.file_id {
+            return Ok(id);
+        }
+        if let Ok(list_tool) = catalog.file_list_tool()
+            && let Ok(files) = list_paper_files_with_tool(tools, list_tool)
+        {
+            if let Some(id) = unique_active_or_open_file_id(&files) {
+                return Ok(id);
+            }
+            if let Some(id) = unique_file_id_by_name(&files, &basic.file_name) {
+                return Ok(id);
+            }
+        }
+    } else if let Ok(list_tool) = catalog.file_list_tool() {
+        let files = list_paper_files_with_tool(tools, list_tool)?;
+        require_file_id_if_ambiguous(&files, None)?;
+        if let Some(id) = unique_active_or_open_file_id(&files) {
+            return Ok(id);
+        }
+    }
+
+    bail!(
+        "could not determine the active Paper file ID; pass --file-id <id> or run `paper use <id>`"
+    )
+}
+
+pub fn is_workspace_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_resources"
+            | "list_files"
+            | "create_file"
+            | "create_folder"
+            | "rename_resource"
+            | "archive_resources"
+            | "unarchive_resources"
+            | "move_resources"
+            | "get_guide"
+            | "open_file"
+    )
+}
+
+pub fn file_id_from_url(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    let path = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if let Some((_, rest)) = path.split_once("/file/") {
+        let id = rest.split('/').next().unwrap_or("").trim();
+        if !id.is_empty() {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 pub fn is_no_file_open(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains("Open a Paper file")
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("open a paper file")
+        || text.contains("no paper file is open")
+        || text.contains("no file is open")
+        || text.contains("no active file")
 }
 
 pub fn with_file_open_hint<T>(tools: &mut impl PaperTools, result: Result<T>) -> Result<T> {
@@ -205,17 +375,19 @@ fn resolve_screenshot_target(
     catalog: &ToolCatalog,
     target: ScreenshotTarget,
     file_id: Option<&str>,
-) -> Result<String> {
+    page_id: Option<&str>,
+) -> Result<(String, Option<String>)> {
     match target {
-        ScreenshotTarget::NodeId(node_id) => Ok(node_id),
+        ScreenshotTarget::NodeId(node_id) => Ok((node_id, file_id.map(str::to_owned))),
         ScreenshotTarget::Selected => {
             catalog.require("get_selection")?;
             let selection = call_selection(tools, file_id)?;
+            let effective_file_id = file_id.map(str::to_owned).or(selection.file_id);
             match selection.nodes.as_slice() {
                 [] => bail!(
                     "no nodes are selected; select one node in Paper or use --active-artboard, --artboard <exact-name>, or a node ID"
                 ),
-                [node] => Ok(node.id.clone()),
+                [node] => Ok((node.id.clone(), effective_file_id)),
                 nodes => bail!(
                     "multiple nodes are selected ({}); select one node or use another screenshot target mode",
                     quoted_names(nodes.iter().map(|node| node.name.as_str()))
@@ -225,41 +397,60 @@ fn resolve_screenshot_target(
         ScreenshotTarget::ActiveArtboard => {
             catalog.require("get_selection")?;
             let selection = call_selection(tools, file_id)?;
+            let selection_file_id = file_id.map(str::to_owned).or(selection.file_id);
             if let [node] = selection.nodes.as_slice()
                 && let Some(artboard_id) = node.artboard_id.as_ref()
             {
-                return Ok(artboard_id.clone());
+                return Ok((artboard_id.clone(), selection_file_id));
             }
 
             catalog.require("get_basic_info")?;
-            let basic = call_basic_info(tools, file_id)?;
+            let basic_page_id = page_id.filter(|_| catalog.accepts_page_id("get_basic_info"));
+            let basic = call_basic_info(tools, file_id, basic_page_id)?;
+            let effective_file_id = selection_file_id.or(basic.file_id);
             match basic.artboards.as_slice() {
                 [] => bail!("the active page contains no artboards"),
-                [artboard] => Ok(artboard.id.clone()),
+                [artboard] => Ok((artboard.id.clone(), effective_file_id)),
                 artboards => bail!(
                     "the active page contains multiple artboards ({}); use --artboard \"<exact-name>\"",
                     quoted_names(artboards.iter().map(|artboard| artboard.name.as_str()))
                 ),
             }
         }
-        ScreenshotTarget::Artboard(name) => resolve_node(tools, &name, file_id),
+        ScreenshotTarget::Artboard(name) => {
+            let basic_page_id = page_id.filter(|_| catalog.accepts_page_id("get_basic_info"));
+            resolve_node_with_file(tools, &name, file_id, basic_page_id)
+        }
     }
 }
 
 fn call_selection(tools: &mut impl PaperTools, file_id: Option<&str>) -> Result<Selection> {
-    let result = tools.call_tool("get_selection", Value::Object(context_arguments(file_id)))?;
+    let result = tools.call_tool(
+        "get_selection",
+        Value::Object(context_arguments(file_id, None)),
+    )?;
     Selection::parse(&result)
 }
 
-fn call_basic_info(tools: &mut impl PaperTools, file_id: Option<&str>) -> Result<BasicInfo> {
-    let result = tools.call_tool("get_basic_info", Value::Object(context_arguments(file_id)))?;
+fn call_basic_info(
+    tools: &mut impl PaperTools,
+    file_id: Option<&str>,
+    page_id: Option<&str>,
+) -> Result<BasicInfo> {
+    let result = tools.call_tool(
+        "get_basic_info",
+        Value::Object(context_arguments(file_id, page_id)),
+    )?;
     BasicInfo::parse(&result)
 }
 
-fn context_arguments(file_id: Option<&str>) -> Map<String, Value> {
+fn context_arguments(file_id: Option<&str>, page_id: Option<&str>) -> Map<String, Value> {
     let mut arguments = Map::new();
     if let Some(file_id) = file_id {
         arguments.insert("fileId".into(), Value::String(file_id.to_owned()));
+    }
+    if let Some(page_id) = page_id {
+        arguments.insert("pageId".into(), Value::String(page_id.to_owned()));
     }
     arguments
 }
@@ -270,6 +461,7 @@ pub struct ToolCatalog {
 
 struct ToolInfo {
     accepts_file_id: bool,
+    accepts_page_id: bool,
     required: Vec<String>,
     properties: Vec<String>,
     read_only: Option<bool>,
@@ -287,7 +479,8 @@ impl ToolCatalog {
                 Some((
                     name,
                     ToolInfo {
-                        accepts_file_id: tool_accepts_file_id(&tool),
+                        accepts_file_id: tool_accepts_property(&tool, "fileId"),
+                        accepts_page_id: tool_accepts_property(&tool, "pageId"),
                         required: tool_required(&tool),
                         properties: tool_properties(&tool),
                         read_only: tool_annotation(&tool, "readOnlyHint"),
@@ -297,6 +490,22 @@ impl ToolCatalog {
             })
             .collect();
         Ok(Self { tools })
+    }
+
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
+    pub fn file_list_tool(&self) -> Result<&'static str> {
+        if self.has_tool("list_resources") {
+            return Ok("list_resources");
+        }
+        if self.has_tool("list_files") {
+            return Ok("list_files");
+        }
+        bail!(
+            "Paper does not expose the required `list_resources` (or legacy `list_files`) tool; run `paper tools --names` and update Paper Desktop if needed"
+        )
     }
 
     pub fn require(&self, name: &str) -> Result<()> {
@@ -312,6 +521,18 @@ impl ToolCatalog {
         self.tools
             .get(name)
             .is_some_and(|tool| tool.accepts_file_id)
+    }
+
+    pub fn requires_file_id(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.required.iter().any(|key| key == "fileId"))
+    }
+
+    pub fn accepts_page_id(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .is_some_and(|tool| tool.accepts_page_id)
     }
 
     pub fn required(&self, name: &str) -> &[String] {
@@ -332,6 +553,7 @@ impl ToolCatalog {
                     "name": name,
                     "required": tool.required,
                     "acceptsFileId": tool.accepts_file_id,
+                    "acceptsPageId": tool.accepts_page_id,
                     "readOnlyHint": tool.read_only,
                     "destructiveHint": tool.destructive
                 })
@@ -393,33 +615,45 @@ pub fn apply_resolved_node(
     arguments
 }
 
+#[cfg(test)]
 pub fn resolve_node(
     tools: &mut impl PaperTools,
     target: &str,
     file_id: Option<&str>,
+    page_id: Option<&str>,
 ) -> Result<String> {
-    let basic = call_basic_info(tools, file_id)?;
+    resolve_node_with_file(tools, target, file_id, page_id).map(|(node_id, _)| node_id)
+}
+
+pub fn resolve_node_with_file(
+    tools: &mut impl PaperTools,
+    target: &str,
+    file_id: Option<&str>,
+    page_id: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let basic = call_basic_info(tools, file_id, page_id)?;
+    let effective_file_id = file_id.map(str::to_owned).or_else(|| basic.file_id.clone());
     let artboard_matches = basic
         .artboards
         .iter()
         .filter(|artboard| artboard.name == target)
         .collect::<Vec<_>>();
     match artboard_matches.as_slice() {
-        [artboard] => return Ok(artboard.id.clone()),
+        [artboard] => return Ok((artboard.id.clone(), effective_file_id)),
         [] => {}
         _ => bail!(
             "multiple artboards are named {target:?}; rename the duplicates or use a raw node ID"
         ),
     }
 
-    if let Some(root) = tree_search_root(&basic, tools, file_id)? {
-        let layers = named_layers(tools, &root, file_id)?;
+    if let Some(root) = tree_search_root(&basic, tools, effective_file_id.as_deref())? {
+        let layers = named_layers(tools, &root, effective_file_id.as_deref())?;
         let layer_matches = layers
             .iter()
             .filter(|(name, _)| name == target)
             .collect::<Vec<_>>();
         match layer_matches.as_slice() {
-            [(_, id)] => return Ok((*id).clone()),
+            [(_, id)] => return Ok(((*id).clone(), effective_file_id)),
             [] => {}
             matches => {
                 let names = quoted_names(matches.iter().map(|(name, _)| name.as_str()));
@@ -428,25 +662,28 @@ pub fn resolve_node(
         }
     }
 
-    Ok(target.to_owned())
+    Ok((target.to_owned(), effective_file_id))
 }
 
-pub fn resolve_tree_root(
+pub fn resolve_tree_root_with_file(
     tools: &mut impl PaperTools,
     target: Option<&str>,
     file_id: Option<&str>,
-) -> Result<String> {
+    page_id: Option<&str>,
+) -> Result<(String, Option<String>)> {
     if let Some(target) = target {
-        return resolve_node(tools, target, file_id);
+        return resolve_node_with_file(tools, target, file_id, page_id);
     }
 
-    let basic = call_basic_info(tools, file_id)?;
+    let basic = call_basic_info(tools, file_id, page_id)?;
+    let effective_file_id = file_id.map(str::to_owned).or_else(|| basic.file_id.clone());
     match basic.artboards.as_slice() {
-        [artboard] => Ok(artboard.id.clone()),
+        [artboard] => Ok((artboard.id.clone(), effective_file_id)),
         artboards => {
-            let selection = call_selection(tools, file_id)?;
+            let selection = call_selection(tools, effective_file_id.as_deref())?;
+            let effective_file_id = effective_file_id.or(selection.file_id);
             if let [node] = selection.nodes.as_slice() {
-                return Ok(node.id.clone());
+                return Ok((node.id.clone(), effective_file_id));
             }
             if artboards.is_empty() {
                 bail!("the active page contains no artboards; pass a target name or node ID");
@@ -481,7 +718,7 @@ fn named_layers(
     node_id: &str,
     file_id: Option<&str>,
 ) -> Result<Vec<(String, String)>> {
-    let mut arguments = context_arguments(file_id);
+    let mut arguments = context_arguments(file_id, None);
     arguments.insert("nodeId".into(), Value::String(node_id.to_owned()));
     let result = match tools.call_tool("get_tree_summary", Value::Object(arguments)) {
         Ok(result) => result,
@@ -491,25 +728,7 @@ fn named_layers(
 }
 
 fn tree_summary_text(result: &Value) -> String {
-    if let Some(payload) = result.get("structuredContent") {
-        if let Some(text) = payload.as_str() {
-            return text.to_owned();
-        }
-        if let Some(text) = payload.get("text").and_then(Value::as_str) {
-            return text.to_owned();
-        }
-        if let Some(text) = payload.get("summary").and_then(Value::as_str) {
-            return text.to_owned();
-        }
-    }
-    result
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
+    extract_tree_text(result).unwrap_or_default()
 }
 
 pub fn parse_tree_names(text: &str) -> Vec<(String, String)> {
@@ -517,12 +736,12 @@ pub fn parse_tree_names(text: &str) -> Vec<(String, String)> {
 }
 
 fn parse_tree_line(line: &str) -> Option<(String, String)> {
-    let name = quoted_name(line)?;
-    let id = node_id_in_line(line)?;
+    let (name, after_name) = quoted_name_with_rest(line)?;
+    let id = node_id_in_line(after_name).or_else(|| node_id_in_line(line))?;
     Some((name, id))
 }
 
-fn quoted_name(line: &str) -> Option<String> {
+fn quoted_name_with_rest(line: &str) -> Option<(String, &str)> {
     let start = line.find('"')?;
     let rest = &line[start + 1..];
     let end = rest.find('"')?;
@@ -530,19 +749,23 @@ fn quoted_name(line: &str) -> Option<String> {
     if name.is_empty() {
         None
     } else {
-        Some(name.to_owned())
+        Some((name.to_owned(), &rest[end + 1..]))
     }
 }
 
 fn node_id_in_line(line: &str) -> Option<String> {
     for (open, close) in [('(', ')'), ('[', ']')] {
-        if let Some(start) = line.rfind(open)
-            && let Some(end) = line[start + 1..].find(close)
-        {
-            let candidate = line[start + 1..start + 1 + end].trim();
+        let mut rest = line;
+        while let Some(start) = rest.find(open) {
+            let after_open = &rest[start + 1..];
+            let Some(end) = after_open.find(close) else {
+                break;
+            };
+            let candidate = after_open[..end].trim();
             if looks_like_node_id(candidate) {
                 return Some(candidate.to_owned());
             }
+            rest = &after_open[end + 1..];
         }
     }
     line.split_whitespace()
@@ -565,10 +788,10 @@ fn looks_like_node_id(value: &str) -> bool {
             .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_alphanumeric()))
 }
 
-fn tool_accepts_file_id(tool: &Value) -> bool {
+fn tool_accepts_property(tool: &Value, property: &str) -> bool {
     tool.get("inputSchema")
         .and_then(|schema| schema.get("properties"))
-        .and_then(|properties| properties.get("fileId"))
+        .and_then(|properties| properties.get(property))
         .is_some()
 }
 
@@ -600,13 +823,31 @@ fn tool_annotation(tool: &Value, key: &str) -> Option<bool> {
 }
 
 fn list_paper_files(tools: &mut impl PaperTools) -> Result<Vec<PaperFile>> {
-    let result = tools.call_tool("list_files", json!({ "limit": 50 }))?;
-    let payload = tool_payload(&result, "list_files")?;
-    let files = payload
-        .get("files")
+    let catalog = ToolCatalog::load(tools)?;
+    let tool_name = catalog.file_list_tool()?;
+    list_paper_files_with_tool(tools, tool_name)
+}
+
+fn list_paper_files_with_tool(
+    tools: &mut impl PaperTools,
+    tool_name: &str,
+) -> Result<Vec<PaperFile>> {
+    let result = tools.call_tool(tool_name, json!({ "limit": 50 }))?;
+    let payload = tool_payload(&result, tool_name)?;
+    let items = payload
+        .get("resources")
+        .or_else(|| payload.get("files"))
         .and_then(Value::as_array)
-        .context("list_files response is missing files")?;
-    files.iter().map(PaperFile::parse).collect()
+        .with_context(|| format!("{tool_name} response is missing resources/files"))?;
+    items
+        .iter()
+        .filter(|item| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "file")
+        })
+        .map(|item| PaperFile::parse(item, tool_name))
+        .collect()
 }
 
 fn require_file_id_if_ambiguous(files: &[PaperFile], file_id: Option<&str>) -> Result<()> {
@@ -618,12 +859,34 @@ fn require_file_id_if_ambiguous(files: &[PaperFile], file_id: Option<&str>) -> R
         .filter(|file| file.open == Some(true))
         .collect::<Vec<_>>();
     if open.len() > 1 {
+        let active_count = open.iter().filter(|file| file.active == Some(true)).count();
+        if active_count == 1 {
+            return Ok(());
+        }
         bail!(
             "multiple Paper files are open ({}); pass --file-id <id>",
             quoted_names(open.iter().map(|file| file.name.as_str()))
         );
     }
     Ok(())
+}
+
+fn unique_active_or_open_file_id(files: &[PaperFile]) -> Option<String> {
+    let active = files
+        .iter()
+        .filter(|file| file.active == Some(true))
+        .collect::<Vec<_>>();
+    if let [file] = active.as_slice() {
+        return Some(file.id.clone());
+    }
+    let open = files
+        .iter()
+        .filter(|file| file.open == Some(true))
+        .collect::<Vec<_>>();
+    if let [file] = open.as_slice() {
+        return Some(file.id.clone());
+    }
+    None
 }
 
 fn inspect_output(
@@ -654,6 +917,7 @@ fn inspect_output(
     let file_id = basic
         .file_id
         .clone()
+        .or_else(|| selection.file_id.clone())
         .or_else(|| unique_file_id_by_name(&files, &basic.file_name));
     let artboards = basic
         .artboards
@@ -683,7 +947,15 @@ fn inspect_output(
         .collect::<Vec<_>>();
     let selected_count = selected.len();
 
-    json!({
+    let mut page = json!({
+        "id": basic.page_id,
+        "name": basic.page_name
+    });
+    if let Some(root_node_id) = basic.root_node_id {
+        page["rootNodeId"] = json!(root_node_id);
+    }
+
+    let mut output = json!({
         "fileOpen": true,
         "fileSource": file_source.as_str(),
         "impliedFileId": implied_file_id,
@@ -691,15 +963,22 @@ fn inspect_output(
             "id": file_id,
             "name": basic.file_name
         },
-        "page": {
-            "id": basic.page_id,
-            "name": basic.page_name
-        },
+        "page": page,
         "artboards": artboards,
         "selection": selected,
         "selectedCount": selected_count,
         "files": files_json
-    })
+    });
+    if !basic.pages.is_empty() {
+        output["pages"] = Value::Array(basic.pages);
+    }
+    if !basic.font_families.is_empty() {
+        output["fontFamilies"] = json!(basic.font_families);
+    }
+    if let Some(token_count) = basic.token_count {
+        output["tokenCount"] = json!(token_count);
+    }
+    output
 }
 
 fn unique_file_id_by_name(files: &[PaperFile], name: &str) -> Option<String> {
@@ -717,25 +996,41 @@ struct PaperFile {
     id: String,
     name: String,
     open: Option<bool>,
+    active: Option<bool>,
+    archived: Option<bool>,
+    draft: Option<bool>,
+    parent_id: Option<String>,
 }
 
 impl PaperFile {
-    fn parse(value: &Value) -> Result<Self> {
+    fn parse(value: &Value, tool_name: &str) -> Result<Self> {
         let id = value
             .get("id")
             .and_then(Value::as_str)
-            .context("list_files returned a file without an ID")?
+            .with_context(|| format!("{tool_name} returned a file without an ID"))?
             .to_owned();
         let name = value
             .get("name")
             .and_then(Value::as_str)
-            .context("list_files returned a file without a name")?
+            .with_context(|| format!("{tool_name} returned a file without a name"))?
             .to_owned();
         let open = value
             .get("isOpen")
             .or_else(|| value.get("open"))
             .and_then(Value::as_bool);
-        Ok(Self { id, name, open })
+        let active = value.get("active").and_then(Value::as_bool);
+        let archived = value.get("archived").and_then(Value::as_bool);
+        let draft = value.get("draft").and_then(Value::as_bool);
+        let parent_id = optional_id(value, "parentId");
+        Ok(Self {
+            id,
+            name,
+            open,
+            active,
+            archived,
+            draft,
+            parent_id,
+        })
     }
 
     fn to_json(&self) -> Value {
@@ -745,6 +1040,18 @@ impl PaperFile {
         });
         if let Some(open) = self.open {
             value["open"] = json!(open);
+        }
+        if let Some(active) = self.active {
+            value["active"] = json!(active);
+        }
+        if let Some(archived) = self.archived {
+            value["archived"] = json!(archived);
+        }
+        if let Some(draft) = self.draft {
+            value["draft"] = json!(draft);
+        }
+        if let Some(parent_id) = &self.parent_id {
+            value["parentId"] = json!(parent_id);
         }
         value
     }
@@ -786,6 +1093,7 @@ fn no_file_open_message(tool: &str, files: Option<&[PaperFile]>) -> String {
 }
 
 struct Selection {
+    file_id: Option<String>,
     nodes: Vec<SelectedNode>,
 }
 
@@ -799,7 +1107,10 @@ impl Selection {
             .iter()
             .map(SelectedNode::parse)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { nodes })
+        Ok(Self {
+            file_id: paper_meta_file_id(result).or_else(|| optional_id(&payload, "fileId")),
+            nodes,
+        })
     }
 }
 
@@ -834,7 +1145,11 @@ struct BasicInfo {
     file_name: String,
     page_id: Option<String>,
     page_name: String,
+    root_node_id: Option<String>,
     artboards: Vec<Artboard>,
+    pages: Vec<Value>,
+    font_families: Vec<String>,
+    token_count: Option<usize>,
 }
 
 impl BasicInfo {
@@ -857,12 +1172,43 @@ impl BasicInfo {
             .iter()
             .map(Artboard::parse)
             .collect::<Result<Vec<_>>>()?;
+        let file_id = optional_id(&payload, "fileId")
+            .or_else(|| paper_meta_file_id(result))
+            .or_else(|| {
+                payload
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(file_id_from_url)
+            });
+        let pages = payload
+            .get("pages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let font_families = payload
+            .get("fontFamilies")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let token_count = payload
+            .pointer("/tokens/items")
+            .and_then(Value::as_array)
+            .map(Vec::len);
         Ok(Self {
-            file_id: optional_id(&payload, "fileId"),
+            file_id,
             file_name,
             page_id: optional_id(&payload, "pageId"),
             page_name,
+            root_node_id: optional_id(&payload, "rootNodeId"),
             artboards,
+            pages,
+            font_families,
+            token_count,
         })
     }
 }
@@ -918,7 +1264,7 @@ fn tool_payload(result: &Value, tool_name: &str) -> Result<Value> {
         .get("content")
         .and_then(Value::as_array)
         .with_context(|| format!("{tool_name} returned no MCP content"))?;
-    for item in content {
+    for item in payload_content(content) {
         let Some(text) = item.get("text").and_then(Value::as_str) else {
             continue;
         };
@@ -979,15 +1325,20 @@ mod tests {
                             "required": ["html", "targetNodeId", "mode"]
                         });
                     } else if *name != "list_files"
+                        && *name != "list_resources"
                         && *name != "get_guide"
                         && *name != "get_font_family_info"
                     {
+                        let mut properties = json!({
+                            "fileId": { "type": "string" },
+                            "nodeId": { "type": "string" },
+                            "targetNodeId": { "type": "string" }
+                        });
+                        if *name == "get_basic_info" || *name == "create_artboard" {
+                            properties["pageId"] = json!({ "type": "string" });
+                        }
                         tool["inputSchema"] = json!({
-                            "properties": {
-                                "fileId": { "type": "string" },
-                                "nodeId": { "type": "string" },
-                                "targetNodeId": { "type": "string" }
-                            }
+                            "properties": properties
                         });
                     }
                     tool
@@ -1076,6 +1427,7 @@ mod tests {
             &mut tools,
             ScreenshotTarget::NodeId("node-secret".into()),
             Some("file-1"),
+            None,
             Some(2.0),
         )
         .unwrap();
@@ -1107,7 +1459,7 @@ mod tests {
             ],
         );
 
-        capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None).unwrap();
+        capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None, None).unwrap();
 
         assert_eq!(tools.calls[1].1["nodeId"], "node-secret");
     }
@@ -1115,8 +1467,8 @@ mod tests {
     #[test]
     fn selected_rejects_empty_selection() {
         let mut tools = MockTools::new(all_tools(), vec![("get_selection", selection(json!([])))]);
-        let error =
-            capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None).unwrap_err();
+        let error = capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None, None)
+            .unwrap_err();
 
         assert!(error.to_string().contains("no nodes are selected"));
         assert_eq!(tools.calls.len(), 1);
@@ -1134,8 +1486,8 @@ mod tests {
                 ])),
             )],
         );
-        let error =
-            capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None).unwrap_err();
+        let error = capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None, None)
+            .unwrap_err();
         let message = error.to_string();
 
         assert!(message.contains("\"Header\", \"Footer\""));
@@ -1160,7 +1512,14 @@ mod tests {
             ],
         );
 
-        capture_screenshot(&mut tools, ScreenshotTarget::ActiveArtboard, None, None).unwrap();
+        capture_screenshot(
+            &mut tools,
+            ScreenshotTarget::ActiveArtboard,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(tools.calls[1].1["nodeId"], "artboard-secret");
         assert!(!tools.calls.iter().any(|(name, _)| name == "get_basic_info"));
@@ -1185,7 +1544,14 @@ mod tests {
             ],
         );
 
-        capture_screenshot(&mut tools, ScreenshotTarget::ActiveArtboard, None, None).unwrap();
+        capture_screenshot(
+            &mut tools,
+            ScreenshotTarget::ActiveArtboard,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(tools.calls[2].1["nodeId"], "artboard-secret");
     }
@@ -1205,8 +1571,14 @@ mod tests {
                 ),
             ],
         );
-        let error = capture_screenshot(&mut tools, ScreenshotTarget::ActiveArtboard, None, None)
-            .unwrap_err();
+        let error = capture_screenshot(
+            &mut tools,
+            ScreenshotTarget::ActiveArtboard,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         let message = error.to_string();
 
         assert!(message.contains("\"Desktop\", \"Mobile\""));
@@ -1223,8 +1595,14 @@ mod tests {
                 ("get_basic_info", basic_info(json!([]))),
             ],
         );
-        let error = capture_screenshot(&mut tools, ScreenshotTarget::ActiveArtboard, None, None)
-            .unwrap_err();
+        let error = capture_screenshot(
+            &mut tools,
+            ScreenshotTarget::ActiveArtboard,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
 
         assert!(error.to_string().contains("contains no artboards"));
     }
@@ -1248,6 +1626,7 @@ mod tests {
         capture_screenshot(
             &mut tools,
             ScreenshotTarget::Artboard("Dashboard — Desktop".into()),
+            None,
             None,
             None,
         )
@@ -1277,6 +1656,7 @@ mod tests {
             ScreenshotTarget::Artboard("Tablet".into()),
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -1298,6 +1678,7 @@ mod tests {
         let error = capture_screenshot(
             &mut tools,
             ScreenshotTarget::Artboard("Dashboard".into()),
+            None,
             None,
             None,
         )
@@ -1330,6 +1711,7 @@ mod tests {
             &mut tools,
             ScreenshotTarget::ActiveArtboard,
             Some("file-1"),
+            None,
             Some(1.0),
         )
         .unwrap();
@@ -1344,8 +1726,8 @@ mod tests {
     #[test]
     fn missing_required_tool_is_actionable() {
         let mut tools = MockTools::new(vec!["get_screenshot"], vec![]);
-        let error =
-            capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None).unwrap_err();
+        let error = capture_screenshot(&mut tools, ScreenshotTarget::Selected, None, None, None)
+            .unwrap_err();
 
         assert!(error.to_string().contains("required `get_selection` tool"));
         assert!(error.to_string().contains("paper tools --names"));
@@ -1376,7 +1758,7 @@ mod tests {
             ],
         );
 
-        let output = read_context(&mut tools, Some("file-1"))
+        let output = read_context(&mut tools, Some("file-1"), None)
             .unwrap()
             .output(true);
         let rendered = serde_json::to_string(&output).unwrap();
@@ -1425,7 +1807,7 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
+        let output = inspect(&mut tools, None, None, crate::state::FileSource::None).unwrap();
 
         assert_eq!(output["fileOpen"], true);
         assert_eq!(output["file"]["id"], "file-1");
@@ -1471,6 +1853,7 @@ mod tests {
         let output = inspect(
             &mut tools,
             Some("explicit-file"),
+            Some("page-9"),
             crate::state::FileSource::Flag,
         )
         .unwrap();
@@ -1479,6 +1862,7 @@ mod tests {
         assert_eq!(output["impliedFileId"], "explicit-file");
         assert_eq!(output["page"]["id"], "page-9");
         assert_eq!(tools.calls[1].1["fileId"], "explicit-file");
+        assert_eq!(tools.calls[1].1["pageId"], "page-9");
         assert_eq!(tools.calls[2].1["fileId"], "explicit-file");
     }
 
@@ -1497,7 +1881,7 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
+        let output = inspect(&mut tools, None, None, crate::state::FileSource::None).unwrap();
         assert_eq!(output["fileOpen"], false);
         assert_eq!(output["fileSource"], "none");
         assert!(output["impliedFileId"].is_null());
@@ -1532,7 +1916,7 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
+        let output = inspect(&mut tools, None, None, crate::state::FileSource::None).unwrap();
         assert_eq!(output["fileOpen"], false);
         assert_eq!(output["open"], "paper open 01M26FFCWR019QQK2BAW2RC1XB");
     }
@@ -1588,7 +1972,7 @@ mod tests {
             )],
         );
 
-        let error = inspect(&mut tools, None, crate::state::FileSource::None).unwrap_err();
+        let error = inspect(&mut tools, None, None, crate::state::FileSource::None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("multiple Paper files are open"));
         assert!(message.contains("\"One\", \"Two\""));
@@ -1621,7 +2005,7 @@ mod tests {
             ],
         );
 
-        let output = inspect(&mut tools, None, crate::state::FileSource::None).unwrap();
+        let output = inspect(&mut tools, None, None, crate::state::FileSource::None).unwrap();
         assert_eq!(output["fileOpen"], true);
         assert_eq!(output["file"]["id"], "file-1");
     }
@@ -1657,8 +2041,10 @@ mod tests {
         let schemas = catalog.schemas();
         assert_eq!(schemas[0]["name"], "get_basic_info");
         assert_eq!(schemas[0]["acceptsFileId"], true);
+        assert_eq!(schemas[0]["acceptsPageId"], true);
         assert_eq!(schemas[1]["name"], "get_font_family_info");
         assert_eq!(schemas[1]["acceptsFileId"], false);
+        assert_eq!(schemas[1]["acceptsPageId"], false);
         assert!(schemas[0].get("inputSchema").is_none());
     }
 
@@ -1738,11 +2124,11 @@ mod tests {
         );
 
         assert_eq!(
-            resolve_node(&mut tools, "Test — Desktop", None).unwrap(),
+            resolve_node(&mut tools, "Test — Desktop", None, None).unwrap(),
             "1-0"
         );
-        assert_eq!(resolve_node(&mut tools, "Hero", None).unwrap(), "1-1");
-        assert_eq!(resolve_node(&mut tools, "H-9", None).unwrap(), "H-9");
+        assert_eq!(resolve_node(&mut tools, "Hero", None, None).unwrap(), "1-1");
+        assert_eq!(resolve_node(&mut tools, "H-9", None, None).unwrap(), "H-9");
     }
 
     #[test]
@@ -1770,7 +2156,7 @@ mod tests {
                 ),
             ],
         );
-        let error = resolve_node(&mut tools, "Hero", None).unwrap_err();
+        let error = resolve_node(&mut tools, "Hero", None, None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("multiple nodes are named"));
         assert!(message.contains("\"Hero\""));
@@ -1791,7 +2177,12 @@ mod tests {
                 }])),
             )],
         );
-        assert_eq!(resolve_tree_root(&mut tools, None, None).unwrap(), "1-0");
+        assert_eq!(
+            resolve_tree_root_with_file(&mut tools, None, None, None)
+                .unwrap()
+                .0,
+            "1-0"
+        );
     }
 
     #[test]
@@ -1803,5 +2194,207 @@ mod tests {
                 ("Footer".into(), "2-0".into())
             ]
         );
+    }
+
+    #[test]
+    fn parse_tree_names_prefers_node_id_over_trailing_text_preview() {
+        let tree = concat!(
+            "Frame \"Landing — Hero (Desktop)\" (DV-0) 1440×900\n",
+            "  Text \"Headline\" (IH-0) 680×171 \"Design faster (opt-in) now\""
+        );
+        assert_eq!(
+            parse_tree_names(tree),
+            vec![
+                ("Landing — Hero (Desktop)".into(), "DV-0".into()),
+                ("Headline".into(), "IH-0".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn inspect_supports_paper_0519_list_resources_multi_tab_and_two_block_envelopes() {
+        let mut tools = MockTools::new(
+            vec![
+                "list_resources",
+                "get_basic_info",
+                "get_selection",
+                "get_screenshot",
+            ],
+            vec![
+                (
+                    "list_resources",
+                    tool_result(json!({
+                        "count": 4,
+                        "resources": [
+                            {"id": "file-bg", "name": "UI Kit", "type": "file", "open": true},
+                            {"id": "file-active", "name": "Hangar", "type": "file", "open": true, "active": true, "parentId": "folder-1"},
+                            {"id": "folder-1", "name": "Work", "type": "folder"},
+                            {"id": "file-closed", "name": "Portfolio", "type": "file"}
+                        ]
+                    })),
+                ),
+                (
+                    "get_basic_info",
+                    json!({
+                        "content": [
+                            {"type": "text", "text": "{\"file\":{\"id\":\"file-active\",\"name\":\"Hangar\"},\"contentHash\":{\"tokens\":\"585f\"}}"},
+                            {"type": "text", "text": json!({
+                                "fileName": "Hangar",
+                                "pageName": "Desktop",
+                                "pageId": "p-4-0",
+                                "url": "https://app.paper.design/file/file-active/p-4-0",
+                                "rootNodeId": "root_node_p-4-0",
+                                "artboards": [{"id": "MIC-1", "name": "Chat · Dark", "width": 1440, "height": 960}],
+                                "pages": [
+                                    {"type": "page", "id": "p-1-0", "name": "Cover", "isActive": false},
+                                    {"type": "divider", "id": "p-8-0"},
+                                    {"type": "page", "id": "p-4-0", "name": "Desktop", "isActive": true}
+                                ],
+                                "fontFamilies": ["Inter", "System Sans-Serif"],
+                                "tokens": {"items": [{"name": "--color-ground", "value": "#0A0A0A"}]}
+                            }).to_string()}
+                        ]
+                    }),
+                ),
+                (
+                    "get_selection",
+                    json!({
+                        "content": [
+                            {"type": "text", "text": "{\"file\":{\"id\":\"file-active\",\"name\":\"Hangar\"},\"contentHash\":{\"tokens\":\"585f\"}}"},
+                            {"type": "text", "text": "{\"selectedNodes\":[],\"count\":0}"}
+                        ]
+                    }),
+                ),
+            ],
+        );
+
+        let output = inspect(&mut tools, None, None, crate::state::FileSource::None).unwrap();
+        assert_eq!(output["fileOpen"], true);
+        assert_eq!(output["file"]["id"], "file-active");
+        assert_eq!(output["file"]["name"], "Hangar");
+        assert_eq!(output["page"]["id"], "p-4-0");
+        assert_eq!(output["page"]["rootNodeId"], "root_node_p-4-0");
+        assert_eq!(output["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            output["fontFamilies"],
+            json!(["Inter", "System Sans-Serif"])
+        );
+        assert_eq!(output["tokenCount"], 1);
+        // Folder must be filtered out of files.
+        assert_eq!(output["files"].as_array().unwrap().len(), 3);
+        assert_eq!(output["files"][1]["active"], true);
+        assert_eq!(output["files"][1]["parentId"], "folder-1");
+        assert_eq!(tools.calls[0].0, "list_resources");
+    }
+
+    #[test]
+    fn ensure_file_id_auto_resolves_required_file_id_from_active_tab() {
+        struct RequiredFileIdMock {
+            calls: Vec<(String, Value)>,
+            responses: VecDeque<(&'static str, Value)>,
+        }
+        impl PaperTools for RequiredFileIdMock {
+            fn list_tools(&mut self) -> Result<Vec<Value>> {
+                Ok(vec![
+                    json!({
+                        "name": "get_basic_info",
+                        "inputSchema": {
+                            "properties": { "fileId": {"type": "string"}, "pageId": {"type": "string"} },
+                            "required": []
+                        }
+                    }),
+                    json!({
+                        "name": "get_node_info",
+                        "inputSchema": {
+                            "properties": { "fileId": {"type": "string"}, "nodeId": {"type": "string"} },
+                            "required": ["nodeId", "fileId"]
+                        }
+                    }),
+                ])
+            }
+            fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
+                self.calls.push((name.to_owned(), arguments));
+                let (expected, response) = self.responses.pop_front().unwrap();
+                assert_eq!(expected, name);
+                Ok(response)
+            }
+        }
+
+        let mut tools = RequiredFileIdMock {
+            calls: Vec::new(),
+            responses: VecDeque::from([(
+                "get_basic_info",
+                json!({
+                    "content": [
+                        {"type": "text", "text": "{\"file\":{\"id\":\"active-1\",\"name\":\"Demo\"}}"},
+                        {"type": "text", "text": "{\"fileName\":\"Demo\",\"pageName\":\"Page 1\",\"artboards\":[]}"}
+                    ]
+                }),
+            )]),
+        };
+        let catalog = ToolCatalog::load(&mut tools).unwrap();
+        let (args, resolved) = ensure_file_id(
+            &mut tools,
+            &catalog,
+            "get_node_info",
+            json!({"nodeId": "DV-0"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.as_deref(), Some("active-1"));
+        assert_eq!(args["fileId"], "active-1");
+        assert_eq!(args["nodeId"], "DV-0");
+    }
+
+    #[test]
+    fn resolve_node_passes_discovered_file_id_to_get_tree_summary() {
+        let mut tools = MockTools::new(
+            vec!["get_basic_info", "get_tree_summary"],
+            vec![
+                (
+                    "get_basic_info",
+                    json!({
+                        "content": [
+                            {"type": "text", "text": "{\"file\":{\"id\":\"active-1\",\"name\":\"Demo\"}}"},
+                            {"type": "text", "text": "{\"fileName\":\"Demo\",\"pageName\":\"Page 1\",\"artboards\":[{\"id\":\"DV-0\",\"name\":\"Desktop\",\"width\":1440,\"height\":900}]}"}
+                        ]
+                    }),
+                ),
+                (
+                    "get_tree_summary",
+                    json!({
+                        "content": [
+                            {"type": "text", "text": "{\"file\":{\"id\":\"active-1\",\"name\":\"Demo\"}}"},
+                            {"type": "text", "text": "{\"summary\":\"Frame \\\"Desktop\\\" (DV-0) 1440×900\\n  Frame \\\"Hero\\\" (IG-0) 1312×654\",\"nodeId\":\"DV-0\",\"depth\":3}"}
+                        ]
+                    }),
+                ),
+            ],
+        );
+
+        let (node_id, resolved_file) =
+            resolve_node_with_file(&mut tools, "Hero", None, None).unwrap();
+        assert_eq!(node_id, "IG-0");
+        assert_eq!(resolved_file.as_deref(), Some("active-1"));
+        assert_eq!(tools.calls[1].0, "get_tree_summary");
+        assert_eq!(tools.calls[1].1["fileId"], "active-1");
+    }
+
+    #[test]
+    fn file_id_from_url_handles_file_and_page_routes() {
+        assert_eq!(
+            file_id_from_url("https://app.paper.design/file/01M6BR6DTBVP6CMWX8PS7859SD/p-1-0")
+                .as_deref(),
+            Some("01M6BR6DTBVP6CMWX8PS7859SD")
+        );
+        assert_eq!(
+            file_id_from_url("/file/01M6BR6DTBVP6CMWX8PS7859SD/p-4-0?foo=1").as_deref(),
+            Some("01M6BR6DTBVP6CMWX8PS7859SD")
+        );
+        assert_eq!(
+            file_id_from_url("https://app.paper.design/file/file-1").as_deref(),
+            Some("file-1")
+        );
+        assert_eq!(file_id_from_url("bare-id"), None);
     }
 }

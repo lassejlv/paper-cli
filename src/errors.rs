@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
+    AuthRequired,
     NoFileOpen,
     InvalidArgs,
     UnknownTool,
@@ -14,6 +15,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::AuthRequired => "AUTH_REQUIRED",
             Self::NoFileOpen => "NO_FILE_OPEN",
             Self::InvalidArgs => "INVALID_ARGS",
             Self::UnknownTool => "UNKNOWN_TOOL",
@@ -44,9 +46,19 @@ pub fn print_stderr(error: &Error) {
 }
 
 fn classify(text: &str) -> ErrorCode {
-    if text.contains("failed to connect to Paper Desktop") || text.contains("could not reach") {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("authentication required")
+        || text.contains("HTTP 401")
+        || lower.contains("no token provided")
+    {
+        ErrorCode::AuthRequired
+    } else if text.contains("failed to connect to Paper") || text.contains("could not reach") {
         ErrorCode::NotConnected
-    } else if text.contains("no Paper file is open") || text.contains("Open a Paper file") {
+    } else if lower.contains("no paper file is open")
+        || lower.contains("open a paper file")
+        || lower.contains("no file is open")
+        || lower.contains("no active file")
+    {
         ErrorCode::NoFileOpen
     } else if text.contains("does not expose a tool named")
         || text.contains("does not expose the required")
@@ -96,6 +108,9 @@ fn tool_name(text: &str) -> Value {
 
 fn hint(code: ErrorCode, text: &str) -> Value {
     match code {
+        ErrorCode::AuthRequired => {
+            json!("Run `paper login` to sign in to Paper's remote MCP server, then retry.")
+        }
         ErrorCode::NoFileOpen => {
             if text.contains("paper open") {
                 json!("Run the paper open command from this message, then retry.")
@@ -104,7 +119,9 @@ fn hint(code: ErrorCode, text: &str) -> Value {
             }
         }
         ErrorCode::NotConnected => {
-            json!("Start Paper Desktop, open a file, then retry `paper inspect`.")
+            json!(
+                "Start Paper Desktop (or pass `--remote` after `paper login`), then retry `paper inspect`."
+            )
         }
         ErrorCode::UnknownTool => {
             json!("Run `paper tools --names` and retry with a live tool name.")
@@ -153,5 +170,13 @@ mod tests {
     fn classifies_invalid_args() {
         let error = anyhow!("INVALID_ARGS: `write_html` is missing required arguments: html");
         assert_eq!(to_json(&error)["code"], "INVALID_ARGS");
+    }
+
+    #[test]
+    fn classifies_auth_required() {
+        let error = anyhow!("failed to connect to Paper: authentication required (HTTP 401)");
+        let payload = to_json(&error);
+        assert_eq!(payload["code"], "AUTH_REQUIRED");
+        assert!(payload["hint"].as_str().unwrap().contains("paper login"));
     }
 }

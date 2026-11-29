@@ -1,7 +1,8 @@
 # paper-cli
 
 `paper-cli` gives terminal-based coding agents full access to the MCP server
-inside [Paper Desktop](https://paper.design/). It is useful when an agent can run
+inside [Paper Desktop](https://paper.design/) as well as Paper's hosted Remote
+MCP server (`https://mcp.paper.design`). It is useful when an agent can run
 shell commands but cannot connect to MCP servers itself.
 
 The CLI does not hard-code a subset of Paper commands. It discovers the live
@@ -11,10 +12,11 @@ other MCP methods.
 
 ## Requirements
 
-- Paper Desktop is running.
-- A Paper file is open.
-
-Paper Desktop serves MCP at `http://127.0.0.1:29979/mcp` by default.
+- **Local Paper Desktop** (default): Paper Desktop is running (serves MCP at
+  `http://127.0.0.1:29979/mcp`) with a Paper file open.
+- **Paper Remote MCP** (`--remote` / `https://mcp.paper.design`): sign in once
+  with `paper login` (or supply `PAPER_TOKEN`). Paper Desktop does not need to
+  be running.
 
 ## Install
 
@@ -88,12 +90,43 @@ the current `paper.exe` exits, allowing the installer to replace the executable
 without a file-lock conflict. The JSON result reports the CLI update as
 scheduled; installer progress then appears in the same terminal.
 
+## Remote MCP (`https://mcp.paper.design`)
+
+Paper's hosted Remote MCP server requires OAuth sign-in first:
+
+```sh
+paper login
+paper --remote status --short
+paper --remote files
+paper --remote use 01M0YQM4F9KY2YBG2MFCP1J27Q
+paper --remote inspect
+```
+
+`paper login` discovers Paper's OAuth endpoints from `https://mcp.paper.design`,
+registers a dynamic PKCE client, opens your browser to sign in (pass
+`--no-browser` in headless environments to print only the URL), and stores the
+OAuth tokens in `$XDG_STATE_HOME/paper-cli/auth.json` (mode `0600` on Unix).
+Expired access tokens refresh automatically when a refresh token is present.
+
+Check auth status or sign out:
+
+```sh
+paper login --status
+paper logout
+```
+
+Pass `--remote` on any command to target `https://mcp.paper.design`, or set
+`PAPER_MCP_URL=https://mcp.paper.design` (and optionally `PAPER_TOKEN` for
+non-interactive environments). Remote credentials are keyed per endpoint and
+are never sent to local Paper Desktop.
+
 ## Check connectivity
 
 Print Paper's complete initialization response:
 
 ```sh
 paper status
+paper --remote status
 ```
 
 For a concise health check with only the endpoint, server, and protocol:
@@ -102,12 +135,12 @@ For a concise health check with only the endpoint, server, and protocol:
 paper status --short
 ```
 
-The short form emits JSON and exits nonzero if Paper Desktop cannot be reached.
+The short form emits JSON and exits nonzero if Paper cannot be reached or
+requires authentication (`AUTH_REQUIRED`).
 
 For agents, start with `inspect`, `use`, `html`, `tree`, and `batch`. Each
 `paper` process is a new MCP session, so the CLI remembers the last file in
-`$XDG_STATE_HOME/paper-cli/active-file` (override with `PAPER_STATE_DIR`). On
-the next command it opens that file in the new session.
+`$XDG_STATE_HOME/paper-cli/active-file` (override with `PAPER_STATE_DIR`).
 
 ```sh
 paper inspect
@@ -117,22 +150,31 @@ paper tree
 paper batch @steps.json
 ```
 
-`inspect` reports `fileSource` (`flag`, `env`, `state`, or `none`) and the
-implied file ID. Resolve order is `--file-id` > `PAPER_FILE_ID` > the state
-file. `paper open` writes that state after a successful open. `paper use
---clear` forgets it. The CLI does not guess a file when state is empty.
+`inspect` reports `fileSource` (`flag`, `env`, `state`, or `none`), the implied
+file ID, the active file/page (plus `pages`, `fontFamilies`, `page.rootNodeId`,
+and `tokenCount` when provided by Paper), artboards, selection, and open/recent
+files. Resolve order is `--file-id` > `PAPER_FILE_ID` > the state file. `paper
+open` writes that state after a successful open. `paper use --clear` forgets it.
+The CLI does not guess a closed file when state is empty.
 
-If Paper marks more than one file as open and no file ID is resolved, `inspect`
-fails and lists the open file names. `--file-id` is injected only when the live
-schema accepts `fileId`. Tools such as `get_font_family_info` ignore that
-argument; opening the file in this session is what makes them work.
+When multiple tabs are open in Paper Desktop and Paper marks one tab as
+`active: true`, `inspect` targets that foreground tab automatically and lists
+all open tabs in `files`. If multiple files are open with no unique active tab
+and no file ID is resolved, `inspect` fails and lists the open file names. For
+tools whose live schema requires `fileId` (Paper Desktop 0.5.19+), the CLI
+automatically resolves the foreground active file's ID when no explicit or
+remembered file ID is set. Pass `--page-id <id>` globally on page-scoped
+commands (`inspect`, `context`, `artboard`, `html`, `tree`, `screenshot`,
+`open`, `call`, `batch`) to work on another page without switching the user's
+canvas.
 
-Default tool output unwraps the MCP envelope (`structuredContent`, or a single
-JSON text block). Pass `--raw` for the full envelope. `--compact` prints JSON
-on one line. The CLI does not wrap long lines; if a PTY wraps output, use
-`--compact` or write large payloads to a file. `--select /pointer` and
-`--print ids` (alias `--quiet`) trim unwrapped results for `call`, `html`, and
-`batch`.
+Default tool output unwraps Paper's MCP envelope (`structuredContent`, or a
+single JSON payload block — automatically stripping Paper 0.5.19's leading
+file-context metadata block). Pass `--raw` for the full envelope. `--compact`
+prints JSON on one line. The CLI does not wrap long lines; if a PTY wraps
+output, use `--compact` or write large payloads to a file. `--select /pointer`
+and `--print ids` (alias `--quiet`) trim unwrapped results for `call`, `html`,
+and `batch`.
 
 `paper context --short` remains the human-facing summary without raw node IDs:
 
@@ -146,14 +188,17 @@ Without `--short`, `paper context` preserves the raw `get_basic_info` and
 
 ## List and open files
 
-List open and recently accessed Paper files as structured MCP JSON:
+List open and recently accessed Paper files and folders (`list_resources`, with
+automatic fallback to legacy `list_files`):
 
 ```sh
 paper files
 paper files --limit 100
+paper files --parent-id <folder-id>
+paper files --include-archived
 ```
 
-For an interactive name-only list:
+For an interactive name-only list of files (folders omitted):
 
 ```sh
 paper files --names
@@ -163,7 +208,7 @@ Open a file by ID, route, or full Paper URL, optionally at a page:
 
 ```sh
 paper open 01M0YQM4F9KY2YBG2MFCP1J27Q
-paper open 'https://app.paper.design/file/01M0YQM4F9KY2YBG2MFCP1J27Q' --page-id 1-0
+paper open 'https://app.paper.design/file/01M0YQM4F9KY2YBG2MFCP1J27Q' --page-id p-1-0
 paper use 01M0YQM4F9KY2YBG2MFCP1J27Q
 ```
 
@@ -174,8 +219,9 @@ Create a file or artboard:
 
 ```sh
 paper new "Demo" --open
+paper new "Copy" --parent-id <folder-id> --clone-file-id <file-id>
 paper artboard "Desktop" --size desktop
-paper artboard "Phone" --size mobile --width 390 --height 844
+paper artboard "Phone" --size mobile --width 390 --height 844 --page-id p-2-0
 ```
 
 Sizes are `desktop` (1440×900), `tablet` (768×1024), and `mobile` (390×844).
@@ -221,8 +267,8 @@ paper schema get_screenshot
 ```
 
 `paper tools --schemas` prints one JSON array of `name`, `required`,
-`acceptsFileId`, `readOnlyHint`, and `destructiveHint` without extra schema
-round trips.
+`acceptsFileId`, `acceptsPageId`, `readOnlyHint`, and `destructiveHint` without
+extra schema round trips.
 
 Call any tool with an inline JSON object:
 
@@ -278,11 +324,12 @@ and optional `into`. `defaults` merge under each step (step wins). `$steps[N]`
 is a JSON pointer into a prior unwrapped result.
 
 On failure, stderr is one JSON object with `code`, `tool`, `message`, and
-`hint`. Codes include `NO_FILE_OPEN`, `INVALID_ARGS`, `UNKNOWN_TOOL`,
-`AMBIGUOUS_TARGET`, `NOT_CONNECTED`, and `TOOL_FAILED`.
+`hint`. Codes include `AUTH_REQUIRED`, `NO_FILE_OPEN`, `INVALID_ARGS`,
+`UNKNOWN_TOOL`, `AMBIGUOUS_TARGET`, `NOT_CONNECTED`, and `TOOL_FAILED`.
 
 `paper doctor` prints CLI version, endpoint, connection, protocol, file state,
-file counts, and a best-effort skill path.
+file counts, remote auth status (when using `--remote` or stored credentials),
+and a best-effort skill path.
 
 ## Capture images
 

@@ -96,7 +96,7 @@ pub fn active_file_path() -> PathBuf {
     state_dir().join("active-file")
 }
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     if let Ok(dir) = env::var("PAPER_STATE_DIR") {
         let dir = dir.trim();
         if !dir.is_empty() {
@@ -125,12 +125,12 @@ fn state_dir() -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
     use tempfile::tempdir;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct EnvGuard {
         key: &'static str,

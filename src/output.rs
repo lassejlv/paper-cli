@@ -54,9 +54,15 @@ pub fn unwrap_tool_result(result: Value) -> Value {
     let Some(content) = result.get("content").and_then(Value::as_array) else {
         return result;
     };
-    let texts = content
+    let payload_items = payload_content(content);
+    let has_non_text = payload_items
         .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        .any(|item| item.get("type").and_then(Value::as_str) != Some("text"));
+    if has_non_text {
+        return result;
+    }
+    let texts = payload_items
+        .iter()
         .filter_map(|item| item.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>();
     if let [text] = texts.as_slice()
@@ -65,6 +71,62 @@ pub fn unwrap_tool_result(result: Value) -> Value {
         return payload;
     }
     result
+}
+
+/// Paper Desktop 0.5.19+ prepends a file-context metadata JSON block
+/// (`{"file": {"id": ..., "name": ...}, "contentHash": ...}`) to every
+/// file-scoped tool response. Return the slice of payload items without that
+/// leading block when another content item follows it.
+pub fn payload_content(content: &[Value]) -> &[Value] {
+    if paper_meta_from_content(content).is_some() {
+        &content[1..]
+    } else {
+        content
+    }
+}
+
+/// Extract the file ID from Paper Desktop's leading file-context metadata
+/// block, if present.
+pub fn paper_meta_file_id(result: &Value) -> Option<String> {
+    let content = result.get("content").and_then(Value::as_array)?;
+    let meta = paper_meta_from_content(content)?;
+    meta.pointer("/file/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn paper_meta_from_content(content: &[Value]) -> Option<Value> {
+    if content.len() < 2 {
+        return None;
+    }
+    let first = &content[0];
+    if first.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = first.get("text").and_then(Value::as_str)?;
+    let parsed: Value = serde_json::from_str(text).ok()?;
+    is_paper_meta_block(&parsed).then_some(parsed)
+}
+
+fn is_paper_meta_block(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let Some(file) = object.get("file").and_then(Value::as_object) else {
+        return false;
+    };
+    if file
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .is_none()
+    {
+        return false;
+    }
+    object
+        .keys()
+        .all(|key| matches!(key.as_str(), "file" | "contentHash"))
 }
 
 pub fn select_pointer(value: &Value, pointer: &str) -> Result<Value> {
@@ -114,13 +176,13 @@ fn collect_name_ids(value: &Value, pairs: &mut serde_json::Map<String, Value>) {
 pub fn file_names_text(result: &Value) -> Result<String> {
     if let Some(files) = result
         .get("structuredContent")
-        .and_then(|content| content.get("files"))
+        .and_then(|content| content.get("resources").or_else(|| content.get("files")))
         .and_then(Value::as_array)
     {
         return render_file_names(files);
     }
 
-    let content = content_array(result)?;
+    let content = payload_content(content_array(result)?);
     for item in content {
         let Some(text) = item.get("text").and_then(Value::as_str) else {
             continue;
@@ -128,12 +190,16 @@ pub fn file_names_text(result: &Value) -> Result<String> {
         let Ok(payload) = serde_json::from_str::<Value>(text) else {
             continue;
         };
-        if let Some(files) = payload.get("files").and_then(Value::as_array) {
+        if let Some(files) = payload
+            .get("resources")
+            .or_else(|| payload.get("files"))
+            .and_then(Value::as_array)
+        {
             return render_file_names(files);
         }
     }
 
-    bail!("list_files response does not contain a files array")
+    bail!("file list response does not contain a resources or files array")
 }
 
 struct WrittenImage {
@@ -249,7 +315,7 @@ fn extract_single_image(result: &Value) -> Result<EncodedImage<'_>> {
 }
 
 pub fn extract_text(result: &Value) -> Result<String> {
-    let content = content_array(result)?;
+    let content = payload_content(content_array(result)?);
     let non_text_types = content
         .iter()
         .filter_map(|item| {
@@ -284,6 +350,43 @@ pub fn extract_text(result: &Value) -> Result<String> {
         bail!("tool returned no text content; omit --text to see the full JSON");
     }
     Ok(output)
+}
+
+/// Extract a readable tree summary from `get_tree_summary`.
+/// Paper Desktop 0.5.19+ wraps the indented tree in a JSON `{"summary": ...}`
+/// payload after the file-context metadata block; older versions returned plain text.
+pub fn extract_tree_text(result: &Value) -> Result<String> {
+    if let Some(payload) = result.get("structuredContent") {
+        if let Some(text) = payload.as_str() {
+            return Ok(ensure_trailing_newline(text));
+        }
+        if let Some(text) = payload
+            .get("summary")
+            .or_else(|| payload.get("text"))
+            .and_then(Value::as_str)
+        {
+            return Ok(ensure_trailing_newline(text));
+        }
+    }
+
+    let unwrapped = unwrap_tool_result(result.clone());
+    if let Some(summary) = unwrapped
+        .get("summary")
+        .or_else(|| unwrapped.get("text"))
+        .and_then(Value::as_str)
+    {
+        return Ok(ensure_trailing_newline(summary));
+    }
+
+    extract_text(result)
+}
+
+fn ensure_trailing_newline(text: &str) -> String {
+    if text.ends_with('\n') {
+        text.to_owned()
+    } else {
+        format!("{text}\n")
+    }
 }
 
 fn content_array(result: &Value) -> Result<&Vec<Value>> {
@@ -349,10 +452,15 @@ fn resolve_output_path(requested_path: &Path, mime_type: &str) -> Result<PathBuf
 fn render_file_names(files: &[Value]) -> Result<String> {
     let mut output = String::new();
     for file in files {
+        if let Some(kind) = file.get("type").and_then(Value::as_str)
+            && kind != "file"
+        {
+            continue;
+        }
         let name = file
             .get("name")
             .and_then(Value::as_str)
-            .context("list_files returned a file without a name")?;
+            .context("file list returned a file without a name")?;
         output.push_str(name);
         output.push('\n');
     }
@@ -664,6 +772,117 @@ mod tests {
         assert_eq!(
             select_pointer(&value, "/nodes").unwrap(),
             json!([{"id": "1-0"}])
+        );
+    }
+
+    #[test]
+    fn unwraps_paper_0519_two_block_json_and_extracts_meta_file_id() {
+        let result = json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": "{\"file\":{\"id\":\"file-42\",\"name\":\"Demo\"},\"contentHash\":{\"tokens\":\"abc\"}}"
+                },
+                {
+                    "type": "text",
+                    "text": "{\"selectedNodes\":[],\"count\":0}"
+                }
+            ]
+        });
+        assert_eq!(paper_meta_file_id(&result).as_deref(), Some("file-42"));
+        let unwrapped = unwrap_tool_result(result);
+        assert_eq!(unwrapped, json!({"selectedNodes": [], "count": 0}));
+    }
+
+    #[test]
+    fn extract_text_skips_paper_0519_metadata_block() {
+        let result = json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": "{\"file\":{\"id\":\"file-42\",\"name\":\"Demo\"},\"contentHash\":{\"tokens\":\"abc\"}}"
+                },
+                {
+                    "type": "text",
+                    "text": ":root {\n  --color-ink: #111;\n}"
+                }
+            ]
+        });
+        assert_eq!(
+            extract_text(&result).unwrap(),
+            ":root {\n  --color-ink: #111;\n}\n"
+        );
+    }
+
+    #[test]
+    fn extract_tree_text_unwraps_summary_json_with_metadata_block() {
+        let result = json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": "{\"file\":{\"id\":\"file-42\",\"name\":\"Demo\"}}"
+                },
+                {
+                    "type": "text",
+                    "text": "{\"summary\":\"Frame \\\"Hero\\\" (DV-0) 1440×900\\n  Text \\\"Title\\\" (IH-0)\",\"nodeId\":\"DV-0\",\"depth\":2}"
+                }
+            ]
+        });
+        assert_eq!(
+            extract_tree_text(&result).unwrap(),
+            "Frame \"Hero\" (DV-0) 1440×900\n  Text \"Title\" (IH-0)\n"
+        );
+    }
+
+    #[test]
+    fn writes_image_from_paper_0519_two_block_screenshot_response() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("shot.jpg");
+        let result = json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": "{\"file\":{\"id\":\"file-42\",\"name\":\"Demo\"}}"
+                },
+                {
+                    "type": "image",
+                    "mimeType": "image/jpeg",
+                    "data": JPEG_DATA
+                }
+            ]
+        });
+        let prepared =
+            prepare_tool_output(result.clone(), false, Some(&path), false, false).unwrap();
+        let PreparedOutput::Json(metadata) = prepared else {
+            panic!("expected JSON metadata");
+        };
+        assert_eq!(metadata["mimeType"], "image/jpeg");
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xd8, 0xff, 0xd9]);
+
+        // Without --output, raw image content is still preserved as JSON.
+        let PreparedOutput::Json(raw_like) =
+            prepare_tool_output(result.clone(), false, None, false, false).unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        assert_eq!(raw_like, result);
+
+        // --text still rejects image payloads even when a metadata text block precedes them.
+        let error = prepare_tool_output(result, true, None, false, false).unwrap_err();
+        assert!(error.to_string().contains("non-text MCP content (image)"));
+    }
+
+    #[test]
+    fn file_names_reads_list_resources_and_skips_folders() {
+        let result = json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"resources\":[{\"id\":\"1\",\"name\":\"First file\",\"type\":\"file\"},{\"id\":\"f1\",\"name\":\"Work\",\"type\":\"folder\"},{\"id\":\"2\",\"name\":\"Second file\",\"type\":\"file\"}],\"count\":3}"
+            }]
+        });
+        assert_eq!(
+            file_names_text(&result).unwrap(),
+            "First file\nSecond file\n"
         );
     }
 }

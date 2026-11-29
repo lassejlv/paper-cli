@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{
     StatusCode,
     blocking::{Client, Response},
-    header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue},
 };
 use serde_json::{Value, json};
 
@@ -15,6 +15,7 @@ const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 pub struct McpClient {
     http: Client,
     endpoint: String,
+    bearer_token: Option<String>,
     session_id: Option<String>,
     protocol_version: String,
     next_id: u64,
@@ -23,7 +24,11 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    pub fn connect(endpoint: &str, timeout: Duration) -> Result<(Self, Value)> {
+    pub fn connect(
+        endpoint: &str,
+        timeout: Duration,
+        bearer_token: Option<String>,
+    ) -> Result<(Self, Value)> {
         let http = Client::builder()
             .timeout(timeout)
             .build()
@@ -32,6 +37,7 @@ impl McpClient {
         let mut client = Self {
             http,
             endpoint: endpoint.to_owned(),
+            bearer_token,
             session_id: None,
             protocol_version: CLIENT_PROTOCOL_VERSION.to_owned(),
             next_id: 1,
@@ -147,12 +153,15 @@ impl McpClient {
             return;
         };
 
-        let _ = self
+        let mut request = self
             .http
             .delete(&self.endpoint)
             .header(HeaderName::from_static(SESSION_HEADER), session_header)
-            .header(HeaderName::from_static(PROTOCOL_HEADER), protocol_header)
-            .send();
+            .header(HeaderName::from_static(PROTOCOL_HEADER), protocol_header);
+        if let Some(token) = self.bearer_token.as_deref() {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let _ = request.send();
     }
 
     fn request_uninitialized(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
@@ -190,17 +199,18 @@ impl McpClient {
             .header(ACCEPT, "application/json, text/event-stream")
             .json(payload);
 
+        if let Some(token) = self.bearer_token.as_deref() {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+
         if initialized {
-            let session_id = self
-                .session_id
-                .as_ref()
-                .context("Paper did not establish an MCP session")?;
-            request = request
-                .header(HeaderName::from_static(SESSION_HEADER), session_id)
-                .header(
-                    HeaderName::from_static(PROTOCOL_HEADER),
-                    &self.protocol_version,
-                );
+            request = request.header(
+                HeaderName::from_static(PROTOCOL_HEADER),
+                &self.protocol_version,
+            );
+            if let Some(session_id) = self.session_id.as_deref() {
+                request = request.header(HeaderName::from_static(SESSION_HEADER), session_id);
+            }
         }
 
         let response = request
@@ -230,6 +240,11 @@ impl Drop for McpClient {
     }
 }
 
+pub fn is_unauthorized(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("authentication required (HTTP 401)") || text.contains("HTTP 401")
+}
+
 fn consume_notification_response(response: Response) -> Result<()> {
     let status = response.status();
     if status.is_success() {
@@ -238,6 +253,9 @@ fn consume_notification_response(response: Response) -> Result<()> {
     let body = response
         .text()
         .context("failed to read Paper's HTTP error response")?;
+    if status == StatusCode::UNAUTHORIZED {
+        bail!("authentication required (HTTP 401): {body}");
+    }
     bail!("HTTP {status}: {body}");
 }
 
@@ -252,6 +270,9 @@ fn parse_request_response(response: Response, expected_id: u64) -> Result<Value>
         .text()
         .context("failed to read Paper's HTTP response")?;
 
+    if status == StatusCode::UNAUTHORIZED {
+        bail!("authentication required (HTTP 401): {body}");
+    }
     if !status.is_success() {
         bail!("HTTP {status}: {body}");
     }
@@ -386,5 +407,104 @@ mod tests {
     fn rejects_empty_sse_stream() {
         let error = parse_sse_messages(": keep-alive\n\n").unwrap_err();
         assert!(error.to_string().contains("empty event stream"));
+    }
+
+    #[test]
+    fn connects_to_stateless_bearer_authenticated_remote_mcp_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for expected_step in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    raw.to_ascii_lowercase()
+                        .contains("authorization: bearer test-token"),
+                    "missing bearer header on step {expected_step}: {raw}"
+                );
+                let response = match expected_step {
+                    0 => {
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "paper-remote", "version": "1.0.0"}
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned(),
+                    _ => {
+                        let body = json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {
+                                "tools": [{"name": "list_resources"}]
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let endpoint = format!("http://{addr}");
+        let (mut client, init) =
+            McpClient::connect(&endpoint, Duration::from_secs(5), Some("test-token".into()))
+                .unwrap();
+        assert_eq!(init["serverInfo"]["name"], "paper-remote");
+        let tools = client.list_tools().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "list_resources");
+        client.close();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn surfaces_http_401_as_unauthorized() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"error":"No token provided."}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        let endpoint = format!("http://{addr}");
+        let error = McpClient::connect(&endpoint, Duration::from_secs(5), None)
+            .err()
+            .expect("expected 401 failure");
+        assert!(is_unauthorized(&error), "unexpected error: {error:#}");
+        server.join().unwrap();
     }
 }

@@ -4,7 +4,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::context::{
-    PaperTools, ToolCatalog, apply_file_id, explain_no_file_open, is_no_file_open, resolve_node,
+    PaperTools, ToolCatalog, apply_page_id, ensure_file_id, explain_no_file_open, is_no_file_open,
+    is_workspace_tool, resolve_node_with_file, stick_open_file,
 };
 use crate::errors;
 use crate::html::{base_dir_for_path, emit_preflight, prepare_html, working_dir};
@@ -28,6 +29,7 @@ pub fn run_batch(
     tools: &mut impl PaperTools,
     payload: Value,
     file_id: Option<&str>,
+    page_id: Option<&str>,
     dry_run: bool,
 ) -> Result<BatchOutcome> {
     let (defaults, steps) = parse_batch(payload)?;
@@ -35,6 +37,8 @@ pub fn run_batch(
     let mut results = Vec::new();
     let mut unwrapped = Vec::new();
     let mut prepared = Vec::new();
+    let mut resolved_file_id = file_id.map(str::to_owned);
+    let mut sticky_opened = false;
 
     for (index, mut step) in steps.into_iter().enumerate() {
         step = merge_defaults(&defaults, step);
@@ -46,10 +50,37 @@ pub fn run_batch(
                 .with_context(|| format!("failed to read HTML from {}", path.display()))?;
             insert_string_argument(&mut step.arguments, "html", html);
         }
-        resolve_into_targets(tools, &mut step.arguments, file_id)?;
+        let target_page_id = step
+            .arguments
+            .get("pageId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| page_id.map(str::to_owned));
+        let basic_page_id = target_page_id
+            .as_deref()
+            .filter(|_| catalog.accepts_page_id("get_basic_info"));
+        if let Some(discovered) = resolve_into_targets(
+            tools,
+            &mut step.arguments,
+            resolved_file_id.as_deref(),
+            basic_page_id,
+        )? && resolved_file_id.is_none()
+        {
+            resolved_file_id = Some(discovered);
+        }
         resolve_step_refs(&mut step.arguments, &unwrapped)?;
         preflight_step_html(&mut step.arguments, &html_base_dir);
-        let arguments = apply_file_id(step.arguments, &step.name, file_id, &catalog);
+        let (arguments, discovered) = ensure_file_id(
+            tools,
+            &catalog,
+            &step.name,
+            step.arguments,
+            resolved_file_id.as_deref(),
+        )?;
+        if resolved_file_id.is_none() {
+            resolved_file_id = discovered;
+        }
+        let arguments = apply_page_id(arguments, &step.name, page_id, &catalog);
         if dry_run {
             prepared.push(json!({
                 "index": index,
@@ -60,6 +91,16 @@ pub fn run_batch(
             }));
             unwrapped.push(Value::Null);
             continue;
+        }
+
+        if !sticky_opened
+            && let Some(id) = resolved_file_id.as_deref()
+            && !is_workspace_tool(&step.name)
+            && !catalog.accepts_file_id(&step.name)
+            && catalog.has_tool("open_file")
+        {
+            stick_open_file(tools, id)?;
+            sticky_opened = true;
         }
 
         match tools.call_tool(&step.name, arguments) {
@@ -305,20 +346,34 @@ fn resolve_into_targets(
     tools: &mut impl PaperTools,
     arguments: &mut Value,
     file_id: Option<&str>,
-) -> Result<()> {
+    page_id: Option<&str>,
+) -> Result<Option<String>> {
     let Some(object) = arguments.as_object_mut() else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(Value::String(into)) = object.remove("into") {
-        let resolved = resolve_node(tools, &into, file_id)?;
+        if into.starts_with("$steps[") {
+            if !object.contains_key("targetNodeId") {
+                object.insert("targetNodeId".into(), Value::String(into));
+            }
+            return Ok(None);
+        }
+        let (resolved, discovered_file_id) =
+            resolve_node_with_file(tools, &into, file_id, page_id)?;
         if !object.contains_key("targetNodeId") {
             object.insert("targetNodeId".into(), Value::String(resolved));
         }
+        return Ok(discovered_file_id);
     } else if let Some(Value::String(target)) = object.get("targetNodeId").cloned() {
-        let resolved = resolve_node(tools, &target, file_id)?;
+        if target.starts_with("$steps[") {
+            return Ok(None);
+        }
+        let (resolved, discovered_file_id) =
+            resolve_node_with_file(tools, &target, file_id, page_id)?;
         object.insert("targetNodeId".into(), Value::String(resolved));
+        return Ok(discovered_file_id);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn resolve_step_refs(value: &mut Value, prior: &[Value]) -> Result<()> {
@@ -538,6 +593,7 @@ mod tests {
                 {"name": "get_selection", "arguments": {"includeHidden": false}}
             ]),
             Some("file-1"),
+            None,
             false,
         )
         .unwrap();
@@ -571,6 +627,7 @@ mod tests {
                 {"name": "get_node_info", "arguments": {"nodeId": "1-2"}},
                 {"name": "get_basic_info"}
             ]),
+            None,
             None,
             false,
         )
@@ -610,6 +667,7 @@ mod tests {
                 "arguments": {"nodeId": "1-2"},
                 "output": path.to_string_lossy()
             }]),
+            None,
             None,
             false,
         )
@@ -652,6 +710,7 @@ mod tests {
                 "name": "get_font_family_info",
                 "arguments": {"familyNames": ["Inter"]}
             }]),
+            None,
             None,
             false,
         )
@@ -712,6 +771,7 @@ mod tests {
                 ]
             }),
             Some("file-1"),
+            None,
             false,
         )
         .unwrap();
@@ -757,6 +817,7 @@ mod tests {
                 "arguments": {"mode": "insert-children"}
             }]),
             Some("file-1"),
+            None,
             false,
         )
         .unwrap();
@@ -780,6 +841,7 @@ mod tests {
             &mut tools,
             json!([{"name": "get_basic_info", "arguments": {"includeHidden": true}}]),
             Some("file-1"),
+            None,
             true,
         )
         .unwrap();
@@ -787,5 +849,113 @@ mod tests {
         assert_eq!(outcome.output["dryRun"], true);
         assert_eq!(outcome.output["steps"][0]["arguments"]["fileId"], "file-1");
         assert!(tools.calls.is_empty());
+    }
+
+    #[test]
+    fn batch_handles_paper_0519_two_block_step_refs_and_required_file_id() {
+        struct Paper0519Mock {
+            calls: Vec<(String, Value)>,
+            responses: VecDeque<(&'static str, Value)>,
+        }
+        impl PaperTools for Paper0519Mock {
+            fn list_tools(&mut self) -> Result<Vec<Value>> {
+                Ok(vec![
+                    json!({
+                        "name": "get_basic_info",
+                        "inputSchema": {
+                            "properties": {"fileId": {"type": "string"}, "pageId": {"type": "string"}},
+                            "required": []
+                        }
+                    }),
+                    json!({
+                        "name": "create_artboard",
+                        "inputSchema": {
+                            "properties": {
+                                "fileId": {"type": "string"},
+                                "pageId": {"type": "string"},
+                                "name": {"type": "string"},
+                                "styles": {"type": "object"}
+                            },
+                            "required": ["name", "styles", "fileId"]
+                        }
+                    }),
+                    json!({
+                        "name": "write_html",
+                        "inputSchema": {
+                            "properties": {
+                                "fileId": {"type": "string"},
+                                "html": {"type": "string"},
+                                "targetNodeId": {"type": "string"},
+                                "mode": {"type": "string"}
+                            },
+                            "required": ["html", "targetNodeId", "mode", "fileId"]
+                        }
+                    }),
+                ])
+            }
+            fn call_tool(&mut self, name: &str, arguments: Value) -> Result<Value> {
+                self.calls.push((name.to_owned(), arguments));
+                let (expected, response) = self.responses.pop_front().unwrap();
+                assert_eq!(expected, name);
+                Ok(response)
+            }
+        }
+
+        let meta =
+            json!({"type": "text", "text": "{\"file\":{\"id\":\"active-1\",\"name\":\"Demo\"}}"});
+        let mut tools = Paper0519Mock {
+            calls: Vec::new(),
+            responses: VecDeque::from([
+                (
+                    "get_basic_info",
+                    json!({
+                        "content": [
+                            meta.clone(),
+                            {"type": "text", "text": "{\"fileName\":\"Demo\",\"pageName\":\"Page 1\",\"artboards\":[]}"}
+                        ]
+                    }),
+                ),
+                (
+                    "create_artboard",
+                    json!({
+                        "content": [
+                            meta.clone(),
+                            {"type": "text", "text": "{\"nodeId\":\"AB-1\",\"name\":\"Hero\"}"}
+                        ]
+                    }),
+                ),
+                (
+                    "write_html",
+                    json!({
+                        "content": [
+                            meta,
+                            {"type": "text", "text": "{\"nodes\":[{\"id\":\"CD-1\",\"name\":\"Card\"}]}"}
+                        ]
+                    }),
+                ),
+            ]),
+        };
+
+        let outcome = run_batch(
+            &mut tools,
+            json!([
+                {"name": "create_artboard", "arguments": {"name": "Hero", "styles": {"width": "1440px", "height": "900px"}}},
+                {"name": "write_html", "arguments": {"targetNodeId": "$steps[0]/nodeId", "html": "<div>Hi</div>", "mode": "insert-children"}}
+            ]),
+            None,
+            Some("p-2-0"),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.output["ok"], true);
+        assert_eq!(tools.calls[0].0, "get_basic_info");
+        assert_eq!(tools.calls[1].0, "create_artboard");
+        assert_eq!(tools.calls[1].1["fileId"], "active-1");
+        assert_eq!(tools.calls[1].1["pageId"], "p-2-0");
+        assert_eq!(tools.calls[2].0, "write_html");
+        assert_eq!(tools.calls[2].1["fileId"], "active-1");
+        assert_eq!(tools.calls[2].1["targetNodeId"], "AB-1");
+        assert!(tools.calls[2].1.get("pageId").is_none());
     }
 }
